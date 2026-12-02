@@ -20,7 +20,12 @@ dist/
 
 # Database and data
 *.db
+*.db-shm
+*.db-wal
+*.log
 data/
 config.db
 .secret_key
+.pytest_cache/
+.ruff_cache/
 nvm
