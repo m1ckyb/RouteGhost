@@ -539,7 +539,8 @@ def check_port_open(port, session=None, base_url=None):
         else:
             return {"open": False, "error": f"Firewall rule shows port {rule_info.get('port', 'unknown')} instead of {port}"}
     except Exception as e:
-        return {"open": False, "error": str(e)}
+        logger.warning("Error checking port status: %s", e)
+        return {"open": False, "error": "Failed to verify port status."}
 
 
 # List of well-known ports to avoid (from IANA registry)
@@ -932,7 +933,8 @@ def _test_service_firewall(service_id):
         service_ip = socket.gethostbyname(hostname)
         service_port = str(port)
     except Exception as e:
-        return {"error": f"Failed to resolve service IP/port: {e}", "status_code": 500}
+        logger.warning("Failed to resolve service IP/port: %s", e)
+        return {"error": "Failed to resolve service IP or port.", "status_code": 500}
 
     # 2. Recalculate the complete desired state for all services
     all_services = db.get_all_services()
@@ -1024,7 +1026,8 @@ def _test_service_firewall(service_id):
                     results["port_check"] = {"status": "ok", "message": f"Port {service_port} is correctly excluded from the group."}
 
     except Exception as e:
-        return {"error": f"An unexpected error occurred during the test: {e}", "status_code": 500}
+        logger.error("Unexpected error during firewall test: %s", e)
+        return {"error": "An unexpected error occurred during the firewall test.", "status_code": 500}
     finally:
         if session:
             logout_unifi(session, base_url)
@@ -1262,6 +1265,31 @@ def check_service_health(target_url, timeout=None):
 # Global cache for health status
 HEALTH_STATUS_CACHE = {}
 
+_DISCORD_WEBHOOK_HOSTS = {
+    "discord.com": "https://discord.com",
+    "discordapp.com": "https://discordapp.com",
+    "ptb.discord.com": "https://ptb.discord.com",
+    "canary.discord.com": "https://canary.discord.com",
+}
+_DISCORD_WEBHOOK_PATH_RE = re.compile(r"^/api/webhooks/(\d+)/([A-Za-z0-9_-]+)$")
+
+def _sanitize_discord_webhook_url(url):
+    """Validate and reconstruct a Discord webhook URL from allowlisted host + path components."""
+    try:
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme != "https":
+            return None
+        base = _DISCORD_WEBHOOK_HOSTS.get(parsed.hostname)
+        if not base:
+            return None
+        match = _DISCORD_WEBHOOK_PATH_RE.match(parsed.path or "")
+        if not match:
+            return None
+        webhook_id, webhook_token = match.group(1), match.group(2)
+        return f"{base}/api/webhooks/{webhook_id}/{webhook_token}"
+    except Exception:
+        return None
+
 def send_discord_notification(message, title=None, color=None, webhook_url=None, msg_type='system'):
     """Send a notification to Discord via Webhook."""
     # Check notification settings
@@ -1273,7 +1301,8 @@ def send_discord_notification(message, title=None, color=None, webhook_url=None,
     if not webhook_url:
         webhook_url = get_setting("DISCORD_WEBHOOK_URL", required=False)
         
-    if not webhook_url:
+    safe_url = _sanitize_discord_webhook_url(webhook_url)
+    if not safe_url:
         return
 
     embed = {
@@ -1293,7 +1322,7 @@ def send_discord_notification(message, title=None, color=None, webhook_url=None,
     }
     
     try:
-        requests.post(webhook_url, json=payload, timeout=5)
+        requests.post(safe_url, json=payload, timeout=5)
     except Exception as e:
         logger.warning("%s", f"⚠️ Failed to send Discord notification: {e}")
 
@@ -1890,7 +1919,8 @@ def _turn_on_service_inner(service, force=False, actor=None, preferred_port=None
             routing.VPSManager.forward_port(443, local_ip, random_port)
             logger.info("%s", f"   Forwarded VPS:443 -> {local_ip}:{random_port}")
         except Exception as e:
-            return {"error": f"VPS configuration failed: {e}"}
+            logger.error("VPS configuration failed: %s", e)
+            return {"error": "VPS port forwarding configuration failed."}
     
     if service.get('random_suffix', 1):
         random_part = ''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))
@@ -2504,12 +2534,13 @@ def register_complete():
         return jsonify({"success": True})
         
     except Exception as e:
+        logger.warning("WebAuthn registration verification failed: %s", e)
         # Clear session on error
         session.pop('registration_challenge', None)
         session.pop('registration_username', None)
         session.pop('registration_rp_id', None)
         session.pop('registration_origin', None)
-        return jsonify({"error": str(e)}), 400
+        return jsonify({"error": "Passkey registration verification failed."}), 400
 
 @app.route('/auth/login/begin', methods=['POST'])
 def login_begin():
@@ -2628,12 +2659,13 @@ def login_complete():
         return jsonify({"success": True})
         
     except Exception as e:
+        logger.warning("WebAuthn authentication verification failed: %s", e)
         # Clear session on error
         session.pop('authentication_challenge', None)
         session.pop('authentication_user_id', None)
         session.pop('authentication_rp_id', None)
         session.pop('authentication_origin', None)
-        return jsonify({"error": str(e)}), 400
+        return jsonify({"error": "Passkey authentication failed."}), 400
 
 @app.route('/auth/login/password', methods=['POST'])
 def login_password():
@@ -2782,7 +2814,8 @@ def change_password():
         db.update_user_password(current_user.id, pwhash)
         return jsonify({"success": True, "message": "Password updated successfully"})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error updating password: %s", e)
+        return jsonify({"error": "Failed to update password."}), 500
 
 @app.route('/auth/passkey/add/begin', methods=['POST'])
 @login_required
@@ -2862,7 +2895,8 @@ def add_passkey_complete():
         
         return jsonify({"success": True})
     except Exception as e:
-        return jsonify({"error": str(e)}), 400
+        logger.warning("Failed to add passkey: %s", e)
+        return jsonify({"error": "Failed to verify passkey."}), 400
 
 @app.route('/auth/passkey/delete/<credential_id>', methods=['POST'])
 @login_required
@@ -2876,8 +2910,8 @@ def delete_passkey(credential_id):
         db.delete_credential(credential_id)
         return jsonify({"success": True})
     except Exception as e:
-        logger.info("%s", f"Error deleting credential: {e}")
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error deleting credential: %s", e)
+        return jsonify({"error": "Failed to delete passkey."}), 500
 
 @app.route('/auth/2fa/setup/begin', methods=['POST'])
 @login_required
@@ -3300,7 +3334,8 @@ def health_check():
             conn.execute("SELECT 1")
         health["database"] = "ok"
     except Exception as e:
-        health["database"] = f"error: {e}"
+        logger.error("Health check database error: %s", e)
+        health["database"] = "error"
         overall_healthy = False
 
     # Redis connectivity
@@ -3310,7 +3345,8 @@ def health_check():
             r.ping()
             health["redis"] = "ok"
         except Exception as e:
-            health["redis"] = f"error: {e}"
+            logger.warning("Health check Redis error: %s", e)
+            health["redis"] = "error"
             # Redis is non-critical; don't fail the health check
     else:
         health["redis"] = "unavailable"
@@ -3644,18 +3680,18 @@ def api_diagnose_service(service_id):
             "target": target_url
         }
     except requests.exceptions.ConnectionError as e:
+        logger.warning("Diagnostic backend connection error for %s: %s", target_url, e)
         diagnostics["checks"]["backend_host"] = {
             "status": "fail",
             "message": "Cannot connect to backend host",
             "target": target_url,
-            "error": str(e)
         }
     except Exception as e:
+        logger.warning("Diagnostic backend check error for %s: %s", target_url, e)
         diagnostics["checks"]["backend_host"] = {
             "status": "fail",
             "message": "Error checking backend host",
             "target": target_url,
-            "error": str(e)
         }
 
     # Add firewall group tests
@@ -3711,7 +3747,8 @@ def api_get_logs():
             return jsonify({"logs": content, "truncated": file_size > max_bytes})
         return jsonify({"logs": "Log file empty or not found.", "truncated": False})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error reading log file: %s", e)
+        return jsonify({"error": "Failed to read log file."}), 500
 
 @app.route('/api/health/check', methods=['POST'])
 @api_key_or_login_required
@@ -3760,7 +3797,8 @@ def api_sync_firewall():
         sync_unifi_groups()
         return jsonify({"message": "Firewall sync triggered"})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error reading log file: %s", e)
+        return jsonify({"error": "Failed to read log file."}), 500
 
 @app.route('/api/firewall/rotate', methods=['POST'])
 @api_key_or_login_required
@@ -3891,7 +3929,8 @@ def api_restore_settings():
         except json.JSONDecodeError:
             return jsonify({"error": "Invalid JSON file"}), 400
         except Exception as e:
-            return jsonify({"error": str(e)}), 500
+            logger.error("Error restoring settings: %s", e)
+            return jsonify({"error": "Failed to restore settings."}), 500
 
 @app.route('/api/settings', methods=['POST'])
 @login_required
@@ -3920,7 +3959,8 @@ def api_save_setting():
                 logger.warning("Failed to reload MQTT after API setting update: %s", e)
         return jsonify({"message": f"Setting '{key}' saved successfully"})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error reading log file: %s", e)
+        return jsonify({"error": "Failed to read log file."}), 500
 
 @app.route('/api/test/mqtt', methods=['POST'])
 @login_required
@@ -3957,7 +3997,8 @@ def test_mqtt_connection_route():
             return jsonify({"error": "Could not connect to MQTT Broker"}), 400
             
     except Exception as e:
-        return jsonify({"error": str(e)}), 400
+        logger.warning("MQTT test connection failed: %s", e)
+        return jsonify({"error": "Could not connect to MQTT Broker."}), 400
     finally:
         if client is not None:
             try:
@@ -3979,7 +4020,8 @@ def api_test_redis():
         r.ping()
         return jsonify({"message": "Redis connection successful!"})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error reading log file: %s", e)
+        return jsonify({"error": "Failed to read log file."}), 500
 
 @app.route('/api/test/redis/clear', methods=['POST'])
 @login_required
@@ -3997,7 +4039,8 @@ def api_clear_redis_routes():
             return jsonify({"message": f"Successfully cleared {len(keys)} Traefik entries from Redis"})
         return jsonify({"message": "No Traefik entries found in Redis"})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        logger.error("Error reading log file: %s", e)
+        return jsonify({"error": "Failed to read log file."}), 500
 
 @app.route('/api/test/vps-ssh', methods=['POST'])
 @login_required
@@ -4044,7 +4087,8 @@ def api_test_unifi():
             status = resp.status_code if resp else "unknown"
             return jsonify({"error": f"Login failed (HTTP {status})"}), 400
     except Exception as e:
-        return jsonify({"error": str(e)}), 400
+        logger.warning("UniFi test connection failed: %s", e)
+        return jsonify({"error": "Could not connect to UniFi controller."}), 400
 
 @app.route('/api/test/cloudflare', methods=['POST'])
 @login_required
@@ -4078,7 +4122,8 @@ def api_test_cloudflare():
         else:
             return jsonify({"error": f"Connection failed: HTTP {response.status_code}"}), 400
     except Exception as e:
-        return jsonify({"error": str(e)}), 400
+        logger.warning("Cloudflare test connection failed: %s", e)
+        return jsonify({"error": "Could not connect to Cloudflare API."}), 400
 
 # Legacy API endpoints for backward compatibility
 @app.route('/api/turn_on', methods=['POST'])
@@ -4133,9 +4178,10 @@ def create_api_key():
         
         return redirect(url_for('settings'))
     except Exception as e:
+        logger.error("Error creating API key: %s", e)
         if request.is_json:
-            return jsonify({"error": str(e)}), 400
-        flash(f'Error creating API key: {str(e)}', 'error')
+            return jsonify({"error": "Failed to create API key."}), 400
+        flash('Error creating API key. Please check the logs.', 'error')
         return redirect(url_for('settings'))
 
 @app.route('/api-keys/<int:key_id>/delete', methods=['POST'])
@@ -4153,7 +4199,8 @@ def delete_api_key_route(key_id):
         flash('API key deleted successfully', 'success')
         return redirect(url_for('settings'))
     except Exception as e:
-        flash(f'Error deleting API key: {str(e)}', 'error')
+        logger.error("Error deleting API key: %s", e)
+        flash('Error deleting API key. Please check the logs.', 'error')
         return redirect(url_for('settings'))
 
 @app.route('/api/system', methods=['GET'])

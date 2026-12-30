@@ -296,7 +296,8 @@ def register_redirect_routes(app, api_key_or_login_required, check_rate_limit_re
                 "redirect": _serialize_redirect(created),
             }), 201
         except ValueError as e:
-            return jsonify({"error": str(e)}), 400
+            logger.warning("Redirect validation error: %s", e)
+            return jsonify({"error": "Invalid redirect parameters. Check slug, URL, service, and expiration format."}), 400
         except Exception as e:
             logger.error("Error creating redirect: %s", e)
             return jsonify({"error": "Failed to create redirect."}), 500
@@ -332,7 +333,8 @@ def register_redirect_routes(app, api_key_or_login_required, check_rate_limit_re
                 "redirect": _serialize_redirect(updated),
             })
         except ValueError as e:
-            return jsonify({"error": str(e)}), 400
+            logger.warning("Redirect update validation error: %s", e)
+            return jsonify({"error": "Invalid redirect parameters. Check slug, URL, service, and expiration format."}), 400
         except Exception as e:
             logger.error("Error updating redirect: %s", e)
             return jsonify({"error": "Failed to update redirect."}), 500

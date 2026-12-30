@@ -1,9 +1,28 @@
+import binascii
 import os
 import subprocess
 import paramiko
 import tempfile
 import database as db
 import shlex
+from logging_config import get_logger
+
+logger = get_logger("routeghost.routing")
+
+
+class TOFUHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+    """Trust-On-First-Use SSH host key policy enforced during handshake."""
+
+    def missing_host_key(self, client, hostname, key):
+        fingerprint = binascii.hexlify(key.get_fingerprint()).decode()
+        stored_fingerprint = db.get_setting("VPS_SSH_HOST_KEY")
+        if stored_fingerprint:
+            if fingerprint != stored_fingerprint:
+                raise paramiko.SSHException(
+                    "SSH host key verification failed: remote host key has changed."
+                )
+        else:
+            db.set_setting("VPS_SSH_HOST_KEY", fingerprint)
 
 def get_routing_mode(service=None):
     if service and service.get('routing_mode'):
@@ -127,34 +146,16 @@ class VPSManager:
                 k = None
 
             client = paramiko.SSHClient()
-            # Use system known_hosts for host key verification
+            # Use system known_hosts + strict TOFU verification during handshake
             known_hosts_path = os.path.expanduser('~/.ssh/known_hosts')
             if os.path.exists(known_hosts_path):
                 client.load_system_host_keys(known_hosts_path)
-            # Fall back to WarningPolicy if no known_hosts file exists
-            client.set_missing_host_key_policy(paramiko.WarningPolicy())  # nosec B507
+            client.set_missing_host_key_policy(TOFUHostKeyPolicy())
             
             if k:
                 client.connect(host, port=port, username=user, pkey=k, timeout=timeout)
             else:
                 client.connect(host, port=port, username=user, key_filename=key_file.name, timeout=timeout)
-                
-            # Trust-On-First-Use (TOFU) host key verification
-            try:
-                remote_key = client.get_transport().get_remote_server_key()
-                import binascii
-                fingerprint = binascii.hexlify(remote_key.get_fingerprint()).decode()
-                stored_fingerprint = db.get_setting("VPS_SSH_HOST_KEY")
-                if stored_fingerprint:
-                    if fingerprint != stored_fingerprint:
-                        client.close()
-                        raise Exception(f"Host key verification failed! Host key has changed. Stored: {stored_fingerprint}, Server: {fingerprint}")
-                else:
-                    db.set_setting("VPS_SSH_HOST_KEY", fingerprint)
-            except Exception as ex:
-                if "Host key verification failed" in str(ex):
-                    raise
-                pass
                 
             return client
         finally:
@@ -238,33 +239,19 @@ class VPSManager:
         key_file.close()
         try:
             client = paramiko.SSHClient()
-            # Use system known_hosts for host key verification
             known_hosts_path = os.path.expanduser('~/.ssh/known_hosts')
             if os.path.exists(known_hosts_path):
                 client.load_system_host_keys(known_hosts_path)
-            client.set_missing_host_key_policy(paramiko.WarningPolicy())  # nosec B507
+            client.set_missing_host_key_policy(TOFUHostKeyPolicy())
             client.connect(host, port=int(port), username=user, key_filename=key_file.name, timeout=5)
-            
-            # Trust-On-First-Use (TOFU) host key verification
-            try:
-                remote_key = client.get_transport().get_remote_server_key()
-                import binascii
-                fingerprint = binascii.hexlify(remote_key.get_fingerprint()).decode()
-                stored_fingerprint = db.get_setting("VPS_SSH_HOST_KEY")
-                if stored_fingerprint:
-                    if fingerprint != stored_fingerprint:
-                        client.close()
-                        return False, f"Host key verification failed! Host key has changed. Stored: {stored_fingerprint}, Server: {fingerprint}"
-                else:
-                    db.set_setting("VPS_SSH_HOST_KEY", fingerprint)
-            except Exception as ex:
-                if "Host key verification failed" in str(ex):
-                    client.close()
-                    return False, str(ex)
             
             client.close()
             return True, "Connection successful"
+        except paramiko.SSHException as e:
+            logger.warning("VPS SSH verification/connection error: %s", e)
+            return False, "SSH authentication or host key verification failed."
         except Exception as e:
-            return False, str(e)
+            logger.warning("VPS SSH test connection failed: %s", e)
+            return False, "Could not connect to VPS SSH server."
         finally:
             os.unlink(key_file.name)
