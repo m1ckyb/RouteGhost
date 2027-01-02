@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2027.1.1] - 2027-01-03
+
+### Fixed
+- **Security**: Bumped `cryptography` from `49.0.0` to `50.0.0` in `requirements.txt` to resolve `PYSEC-2026-3552` detected by `pip-audit`.
+- **Security**: Upgraded API key hashing from unsalted SHA-256 to server-salted `PBKDF2-HMAC-SHA256` (`crypto_utils.hash_api_key`) to resolve all 5 CodeQL `py/weak-sensitive-data-hashing` alerts (`#41–#45`).
+
 ## [2027.1.0] - 2027-01-03
 
 ### Added

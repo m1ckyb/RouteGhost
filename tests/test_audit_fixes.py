@@ -1,8 +1,9 @@
 """Regression tests for security, reliability, and concurrency audit fixes."""
-import hashlib
 from unittest.mock import patch, MagicMock
 
 import pytest
+
+from crypto_utils import hash_api_key
 
 
 def _create_user(db_mod, username, password="StrongPass1!"):
@@ -68,7 +69,7 @@ class TestPasswordSecurity:
         uid1 = _create_user(db, "audit_owner", "StrongPass1!")
         uid2 = _create_user(db, "audit_victim", "StrongPass1!")
         api_key = "secret-api-key-audit"
-        db.add_api_key(uid1, hashlib.sha256(api_key.encode()).hexdigest(), "audit-key")
+        db.add_api_key(uid1, hash_api_key(api_key, db.DATA_DIR), "audit-key")
         try:
             # API key alone cannot reset passwords (requires session login)
             client_api = app.test_client()
@@ -335,7 +336,7 @@ class TestPrincipalAuditRegressions:
     def test_redirect_put_preserves_expires_at_when_omitted(self, app, db):
         uid = _create_user(db, "audit_redir_exp")
         api_key = "redir-exp-test-key"
-        db.add_api_key(uid, hashlib.sha256(api_key.encode()).hexdigest(), "k")
+        db.add_api_key(uid, hash_api_key(api_key, db.DATA_DIR), "k")
         headers = {"X-API-Key": api_key}
         try:
             client = app.test_client()

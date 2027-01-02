@@ -1,10 +1,9 @@
 """Tests for the /redir/<slug> short-link and protected RouteGhost service redirect feature."""
-import hashlib
-
 import pytest
 
+from crypto_utils import hash_api_key
+
 TEST_API_KEY = "redir-test-api-key"
-TEST_API_KEY_HASH = hashlib.sha256(TEST_API_KEY.encode()).hexdigest()
 
 
 @pytest.fixture
@@ -12,7 +11,7 @@ def auth_headers(db):
     from werkzeug.security import generate_password_hash
     uid = db.add_user("redir_admin")
     db.update_user_password(uid, generate_password_hash("StrongPass1!"))
-    db.add_api_key(uid, TEST_API_KEY_HASH, "redir-key")
+    db.add_api_key(uid, hash_api_key(TEST_API_KEY, db.DATA_DIR), "redir-key")
     yield {"X-API-Key": TEST_API_KEY}
     db.delete_user(uid)
 

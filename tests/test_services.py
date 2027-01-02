@@ -1,11 +1,11 @@
 """Integration tests for service CRUD, enable/disable, and API endpoints."""
-import hashlib
 from unittest.mock import patch, MagicMock
 
 import pytest
 
+from crypto_utils import hash_api_key
+
 TEST_API_KEY = "test-bypass-key"
-TEST_API_KEY_HASH = hashlib.sha256(TEST_API_KEY.encode()).hexdigest()
 
 
 class CSRFBypassClient:
@@ -46,7 +46,7 @@ def _create_test_user(db_mod, username="svcuser", password="TestPass1!"):
     from werkzeug.security import generate_password_hash as _gph
     user_id = db_mod.add_user(username)
     db_mod.update_user_password(user_id, _gph(password))
-    db_mod.add_api_key(user_id, TEST_API_KEY_HASH, f"test-key-{username}")
+    db_mod.add_api_key(user_id, hash_api_key(TEST_API_KEY, db_mod.DATA_DIR), f"test-key-{username}")
     return user_id
 
 

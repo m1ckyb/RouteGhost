@@ -14,7 +14,6 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 import base64
-import hashlib
 import ipaddress
 import socket
 import re
@@ -57,7 +56,7 @@ from redirects import register_redirect_routes
 
 # Import DATA_DIR and SENSITIVE_SETTINGS
 from database import DATA_DIR
-from crypto_utils import SENSITIVE_SETTINGS, get_session_secret_key
+from crypto_utils import SENSITIVE_SETTINGS, get_session_secret_key, hash_api_key
 
 LOG_FILE = os.path.join(DATA_DIR, 'app.log')
 
@@ -1999,7 +1998,7 @@ def check_csrf_protection():
         if request.path.startswith('/api/'):
             api_key = (request.headers.get('X-API-Key') or '').strip()
             if api_key:
-                key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+                key_hash = hash_api_key(api_key, DATA_DIR)
                 if db.get_api_key_by_hash(key_hash):
                     return
         csrf.protect()
@@ -2102,7 +2101,7 @@ def api_key_or_login_required(f):
             if not api_key:
                 return jsonify({"error": "Invalid API key"}), 401
 
-            key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+            key_hash = hash_api_key(api_key, DATA_DIR)
             key_data = db.get_api_key_by_hash(key_hash)
             if key_data:
                 db.update_api_key_last_used(key_hash)
@@ -2524,7 +2523,7 @@ def check_2fa_enforcement():
 
         api_key = (request.headers.get('X-API-Key') or '').strip()
         if request.path.startswith('/api') and api_key:
-            key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+            key_hash = hash_api_key(api_key, DATA_DIR)
             if db.get_api_key_by_hash(key_hash):
                 return
 
@@ -4127,8 +4126,8 @@ def create_api_key():
         # Generate a random API key (32 bytes = 64 hex characters)
         api_key = secrets.token_hex(32)
         
-        # Hash the key for storage
-        key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+        # Hash the key for storage using PBKDF2-HMAC-SHA256
+        key_hash = hash_api_key(api_key, DATA_DIR)
         
         # Store in database
         db.add_api_key(current_user.id, key_hash, name)

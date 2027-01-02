@@ -71,6 +71,13 @@ def get_session_secret_key(data_dir):
     return hmac.new(material, b"routeghost:flask-session:v1", hashlib.sha256).digest()
 
 
+def hash_api_key(api_key, data_dir):
+    """Derive a deterministic, server-salted PBKDF2-HMAC-SHA256 digest for API key storage and lookup."""
+    material = _get_secret_material(data_dir)
+    salt = hmac.new(material, b"routeghost:api-key-salt:v1", hashlib.sha256).digest()
+    return hashlib.pbkdf2_hmac("sha256", str(api_key).encode("utf-8"), salt, 100_000).hex()
+
+
 def get_fernet(data_dir):
     """Return a cached Fernet instance bound to data_dir / env key."""
     cache_key = (data_dir, os.environ.get("ROUTEGHOST_ENCRYPTION_KEY", ""))
