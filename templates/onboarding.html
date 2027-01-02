@@ -47,9 +47,9 @@
                 
                 <div class="form-group">
                     <label for="CF_API_TOKEN">Cloudflare API Token *</label>
-                    <input type="password" id="CF_API_TOKEN" name="CF_API_TOKEN" required 
-                           value="{{ settings.get('CF_API_TOKEN', '') }}" autocomplete="off"
-                           placeholder="Your Cloudflare API token">
+                    <input type="password" id="CF_API_TOKEN" name="CF_API_TOKEN" {% if 'CF_API_TOKEN' not in configured_secrets %}required{% endif %}
+                           value="" autocomplete="off"
+                           placeholder="{{ '•••••••• (configured — leave blank to keep)' if 'CF_API_TOKEN' in configured_secrets else 'Your Cloudflare API token' }}">
                     <small>Create a token with Zone:DNS:Edit permissions</small>
                 </div>
                 
@@ -97,8 +97,8 @@
                 <div class="form-group">
                     <label for="REDIS_PASS">Redis Password</label>
                     <input type="password" id="REDIS_PASS" name="REDIS_PASS" 
-                           value="{{ settings.get('REDIS_PASS', '') }}" autocomplete="off"
-                           placeholder="Leave empty if no password">
+                           value="" autocomplete="off"
+                           placeholder="{{ '•••••••• (configured — leave blank to keep)' if 'REDIS_PASS' in configured_secrets else 'Leave empty if no password' }}">
                     <small>Optional - only if your Redis requires authentication</small>
                 </div>
             </div>
@@ -134,7 +134,8 @@
                     <div class="form-group">
                         <label for="UNIFI_PASS">UniFi Password</label>
                         <input type="password" id="UNIFI_PASS" name="UNIFI_PASS" 
-                               value="{{ settings.get('UNIFI_PASS', '') }}" autocomplete="off">
+                               value="" autocomplete="off"
+                               placeholder="{{ '•••••••• (configured — leave blank to keep)' if 'UNIFI_PASS' in configured_secrets else '' }}">
                     </div>
                     
                     <div class="form-group">
@@ -363,6 +364,16 @@ function showStep(step) {
 }
 
 function nextStep() {
+    const activeStepEl = document.querySelector(`.onboarding-step[data-step="${currentStep}"]`);
+    if (activeStepEl) {
+        const fields = activeStepEl.querySelectorAll('input, select, textarea');
+        for (const field of fields) {
+            if (!field.checkValidity()) {
+                field.reportValidity();
+                return;
+            }
+        }
+    }
     if (currentStep < totalSteps) {
         currentStep++;
         showStep(currentStep);
@@ -390,45 +401,40 @@ function toggleOnboardingFirewall() {
 async function restoreOnboardingSettings() {
     const fileInput = document.getElementById('onboarding_restore_file');
     const file = fileInput.files[0];
-    
+
     if (!file) {
-        alert('Please select a backup file first.');
+        showToast('Please select a backup file first.', 'warning');
         return;
     }
-    
+
     const formData = new FormData();
     formData.append('file', file);
-    
+
     try {
         const restoreResponse = await fetch('/api/settings/restore', {
             method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            },
+            headers: { 'X-CSRFToken': getCsrfToken() },
             body: formData
         });
-        
-        const data = await restoreResponse.json();
-        
+
+        const data = await parseJsonResponse(restoreResponse);
+
         if (restoreResponse.ok) {
-            // Mark onboarding as complete
-            const completeResponse = await fetch('/onboarding/complete', { 
+            const completeResponse = await fetch('/onboarding/complete', {
                 method: 'POST',
-                headers: {
-                    'X-CSRFToken': getCsrfToken()
-                }
+                headers: { 'X-CSRFToken': getCsrfToken() }
             });
-            if (completeResponse.ok) {
-                alert('✅ ' + data.message + '\nSetup complete! Redirecting...');
-                window.location.href = '/';
+            if (completeResponse.ok && !completeResponse.url.includes('/onboarding')) {
+                showToast(data.message + ' Setup complete!', 'success');
+                setTimeout(() => { window.location.href = '/'; }, 600);
             } else {
-                alert('❌ Settings restored, but failed to finalize onboarding. Please reload.');
+                showToast('Settings restored, but failed to finalize onboarding. Please reload.', 'error');
             }
         } else {
-            alert('❌ ' + (data.error || 'Restore failed'));
+            showToast(data.error || 'Restore failed', 'error');
         }
     } catch (e) {
-        alert('Error: ' + e.message);
+        showToast('Error: ' + e.message, 'error');
     }
 }
 

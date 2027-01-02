@@ -2,6 +2,7 @@
 import os
 import re
 import secrets
+import sqlite3
 import string
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -89,7 +90,8 @@ def _resolve_redirect_destination(redir):
             return None, "The target service no longer exists."
         if not service.get("enabled") or not service.get("current_hostname"):
             return None, f"'{service['name']}' is currently offline."
-        return f"https://{service['current_hostname']}", None
+        scheme = "http" if service.get("current_port") == 80 else "https"
+        return f"{scheme}://{service['current_hostname']}", None
     return redir.get("target_url"), None
 
 
@@ -137,6 +139,8 @@ def _parse_redirect_payload(data, existing=None):
             return None, (jsonify({"error": "Selected service does not exist."}), 404)
 
     passcode = (data.get("passcode") or "").strip()
+    if len(passcode) > 256:
+        raise ValueError("Passcode must be 256 characters or fewer.")
     clear_passcode = bool(data.get("clear_passcode", False))
     if existing:
         if clear_passcode:
@@ -149,12 +153,12 @@ def _parse_redirect_payload(data, existing=None):
             keep_passcode = True
             passcode_hash = None
         enabled = existing["enabled"] if "enabled" not in data else (1 if data.get("enabled") else 0)
+        expires_at = existing["expires_at"] if "expires_at" not in data else validate_expires_at(data.get("expires_at"))
     else:
         keep_passcode = False
         passcode_hash = generate_password_hash(passcode) if passcode else None
         enabled = 1 if data.get("enabled", True) else 0
-
-    expires_at = validate_expires_at(data.get("expires_at"))
+        expires_at = validate_expires_at(data.get("expires_at"))
 
     return {
         "slug": slug,
@@ -218,7 +222,7 @@ def register_redirect_routes(app, api_key_or_login_required, check_rate_limit_re
                 return _no_cache_response(resp)
 
             passcode = request.form.get("passcode", "")
-            if not passcode or not check_password_hash(redir["passcode_hash"], passcode):
+            if not passcode or len(passcode) > 256 or not check_password_hash(redir["passcode_hash"], passcode):
                 resp = make_response(
                     render_template(
                         "redir_gate.html",
@@ -295,6 +299,8 @@ def register_redirect_routes(app, api_key_or_login_required, check_rate_limit_re
                 "message": f"Redirect '/redir/{parsed['slug']}' created successfully!",
                 "redirect": _serialize_redirect(created),
             }), 201
+        except sqlite3.IntegrityError:
+            return jsonify({"error": f"Slug '{parsed['slug']}' is already in use."}), 409
         except ValueError as e:
             logger.warning("Redirect validation error: %s", e)
             return jsonify({"error": "Invalid redirect parameters. Check slug, URL, service, and expiration format."}), 400
@@ -332,6 +338,8 @@ def register_redirect_routes(app, api_key_or_login_required, check_rate_limit_re
                 "message": f"Redirect '/redir/{parsed['slug']}' updated successfully!",
                 "redirect": _serialize_redirect(updated),
             })
+        except sqlite3.IntegrityError:
+            return jsonify({"error": f"Slug '{parsed['slug']}' is already in use."}), 409
         except ValueError as e:
             logger.warning("Redirect update validation error: %s", e)
             return jsonify({"error": "Invalid redirect parameters. Check slug, URL, service, and expiration format."}), 400

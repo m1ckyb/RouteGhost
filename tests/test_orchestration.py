@@ -1,40 +1,5 @@
 """Unit and integration tests for core service orchestration, UniFi sync, VPS routing, MQTT, and 2FA/settings security."""
-import os
-import sys
-import tempfile
-import shutil
 from unittest.mock import patch, MagicMock
-
-import pytest
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _setup_test_env():
-    os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
-    os.environ.setdefault("CF_API_TOKEN", "test")
-    os.environ.setdefault("CF_ZONE_ID", "test")
-    os.environ.setdefault("DOMAIN_ROOT", "test.example.com")
-    yield
-    data_dir = os.environ.get("DATA_DIR")
-    if data_dir and os.path.isdir(data_dir):
-        shutil.rmtree(data_dir, ignore_errors=True)
-
-
-@pytest.fixture(scope="session")
-def app():
-    from main import app as flask_app
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-    flask_app.config["SESSION_COOKIE_SECURE"] = False
-    yield flask_app
-
-
-@pytest.fixture
-def db(app):
-    import database as _db
-    return _db
 
 
 def _create_user(db_mod, username, password="StrongPass1!"):

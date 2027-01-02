@@ -1,5 +1,5 @@
 # Ruff configuration file
-# Pin standard pycodestyle and pyflakes rules to maintain consistent and deterministic linting behavior
+target-version = "py312"
 
 [lint]
 select = [

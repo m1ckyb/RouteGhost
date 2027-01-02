@@ -62,6 +62,8 @@ Bypasses Cloudflare's proxy and your local firewall ingress entirely by tunnelin
 
 #### 👻 Ghost Mode Setup Guide
 
+> **Note (Non-Root Docker Hardening):** By default, `docker-compose.yml` drops unnecessary Linux capabilities (`cap_drop: [ALL]`, `no-new-privileges:true`) and runs RouteGhost as non-root `appuser`. Because `wg-quick` requires `CAP_NET_ADMIN` and root network privileges, WireGuard Ghost Mode should run with a dedicated WireGuard sidecar container (sharing the network namespace) or an isolated privileged deployment.
+
 **1. Prepare your VPS**
 *   Get a VPS (Ubuntu/Debian recommended).
 *   Install WireGuard: `apt install wireguard`.
@@ -122,9 +124,11 @@ Authenticate via browser session or `X-API-Key` header.
 ## 🔐 Security & Auth
 
 *   **Passkeys**: Uses WebAuthn for passwordless, phishing-resistant login. Registration is automatically locked after the first admin user is created.
-*   **Encryption at Rest**: Sensitive settings (API tokens, passwords, SSH/WireGuard private keys, Discord webhooks, and TOTP secrets) are encrypted in SQLite using Fernet symmetric encryption (`ROUTEGHOST_ENCRYPTION_KEY` or `/app/data/.secret_key`) and are never echoed back into HTML forms or unencrypted backups.
+*   **Encryption at Rest & Key Separation**: Sensitive settings (API tokens, passwords, SSH/WireGuard private keys, Discord webhooks, and TOTP secrets) are encrypted in SQLite using Fernet symmetric encryption (`ROUTEGHOST_ENCRYPTION_KEY` or `/app/data/.secret_key`) and are never echoed back into HTML forms, onboarding pages, or unencrypted backups. Flask session cookies use a domain-separated HMAC-SHA256 subkey.
+*   **SSH Host Key Verification**: VPS SSH connections enforce per-host (`host:port`) SHA-256 Trust-On-First-Use (TOFU) verification and load SSH private keys purely in memory.
+*   **CSRF & Session Hardening**: State-changing endpoints (including `POST /logout`) enforce CSRF protection; API key exemptions apply only to verified `X-API-Key` headers.
 *   **Network**: Randomizes ports to evade scanners. Firewall rules are only active when services are enabled.
-*   **Production**: If running behind a reverse proxy, set `RP_ID` (e.g., `example.com`), `ORIGIN` (e.g., `https://example.com`), and optionally `TRUSTED_PROXY_COUNT` (default `1`) for accurate client IP rate limiting.
+*   **Production Environment Variables**: When running behind a reverse proxy, set `RP_ID` (e.g., `example.com`), `ORIGIN` (e.g., `https://example.com`), `TRUSTED_PROXY_COUNT` (default `1`), `ROUTEGHOST_ENCRYPTION_KEY`, and optionally `SESSION_COOKIE_SECURE=0` only for plain-HTTP LAN deployments. See `.env.example` for all supported variables.
 
 ## 🏗️ Architecture
 

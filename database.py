@@ -3,6 +3,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from cryptography.fernet import InvalidToken
 from crypto_utils import SENSITIVE_SETTINGS, encrypt_value, decrypt_value, is_encrypted
 
 # Lightweight TTL cache for settings to avoid per-query SQLite connection churn
@@ -89,15 +90,14 @@ def init_db():
             )
         """)
         
-        # Check current schema version
-        cursor = conn.execute("SELECT MAX(version) as version FROM schema_version")
-        row = cursor.fetchone()
-        current_version = row['version'] if row['version'] else 0
-        
-        # Wrap all migrations in a transaction for atomicity
+        # Wrap version check and all migrations in a write transaction for atomicity
         conn.execute("BEGIN IMMEDIATE")
         
         try:
+            # Check current schema version inside the write lock
+            cursor = conn.execute("SELECT MAX(version) as version FROM schema_version")
+            row = cursor.fetchone()
+            current_version = row['version'] if row['version'] else 0
             # Migration 1: Add hass_entity_id column if not exists
             if current_version < 1:
                 cursor = conn.execute("PRAGMA table_info(services)")
@@ -234,6 +234,7 @@ def init_db():
 
 def migrate_encrypt_sensitive_settings():
     """Encrypt any existing plaintext sensitive settings and TOTP secrets at rest."""
+    migrated = False
     with get_db() as conn:
         for key in SENSITIVE_SETTINGS:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -243,12 +244,16 @@ def migrate_encrypt_sensitive_settings():
                     "UPDATE settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?",
                     (enc, key),
                 )
+                migrated = True
         rows = conn.execute("SELECT id, totp_secret FROM users WHERE totp_secret IS NOT NULL AND totp_secret != ''").fetchall()
         for row in rows:
             if not is_encrypted(row['totp_secret']):
                 enc = encrypt_value(row['totp_secret'], DATA_DIR)
                 conn.execute("UPDATE users SET totp_secret = ? WHERE id = ?", (enc, row['id']))
+                migrated = True
         conn.commit()
+    if migrated:
+        invalidate_settings_cache()
 
 def _configure_connection(conn):
     """Apply standard pragmas to a new SQLite connection."""
@@ -263,6 +268,9 @@ def get_db():
     _configure_connection(conn)
     try:
         yield conn
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -376,8 +384,13 @@ def _decrypt_user_row(row):
     if not row:
         return None
     d = dict(row)
+    d['totp_decrypt_error'] = False
     if d.get('totp_secret'):
-        d['totp_secret'] = decrypt_value(d['totp_secret'], DATA_DIR)
+        try:
+            d['totp_secret'] = decrypt_value(d['totp_secret'], DATA_DIR, raise_on_error=True)
+        except InvalidToken:
+            d['totp_secret'] = None
+            d['totp_decrypt_error'] = True
     return d
 
 # User CRUD operations
@@ -575,9 +588,9 @@ def get_redirect(redir_id):
         return dict(row) if row else None
 
 def get_redirect_by_slug(slug):
-    """Get a specific redirect by slug (case-insensitive)."""
+    """Get a specific redirect by slug (case-insensitive using COLLATE NOCASE index)."""
     with get_db() as conn:
-        cursor = conn.execute("SELECT * FROM redirects WHERE LOWER(slug) = LOWER(?)", (slug,))
+        cursor = conn.execute("SELECT * FROM redirects WHERE slug = ? COLLATE NOCASE", (slug,))
         row = cursor.fetchone()
         return dict(row) if row else None
 

@@ -43,7 +43,7 @@
         
         <div class="form-group">
             <label for="target_url">Target URL</label>
-            <input type="text" id="target_url" name="target_url" required 
+            <input type="url" id="target_url" name="target_url" required 
                    value="{{ service.target_url if service else '' }}"
                    placeholder="http://192.168.1.10:8096">
             <small>Internal URL where the service is accessible</small>
@@ -98,13 +98,21 @@ function updatePrefixHelp() {
     const helpText = document.getElementById('prefix-help');
     const input = document.getElementById('subdomain_prefix');
     const label = document.getElementById('prefix-label');
-    
+
+    helpText.textContent = '';
+    const code = document.createElement('code');
     if (isRandom) {
-        helpText.innerHTML = "Short prefix for rotating subdomains (e.g., 'jf' creates <code>jf-abc123.domain.com</code>)";
+        helpText.appendChild(document.createTextNode("Short prefix for rotating subdomains (e.g., 'jf' creates "));
+        code.textContent = 'jf-abc123.domain.com';
+        helpText.appendChild(code);
+        helpText.appendChild(document.createTextNode(')'));
         input.placeholder = "jf";
         label.textContent = "Subdomain Prefix";
     } else {
-        helpText.innerHTML = "Full subdomain to use (e.g., 'jellyfin' creates <code>jellyfin.domain.com</code>)";
+        helpText.appendChild(document.createTextNode("Full subdomain to use (e.g., 'jellyfin' creates "));
+        code.textContent = 'jellyfin.domain.com';
+        helpText.appendChild(code);
+        helpText.appendChild(document.createTextNode(')'));
         input.placeholder = "jellyfin";
         label.textContent = "Subdomain Hostname";
     }

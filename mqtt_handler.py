@@ -26,6 +26,7 @@ def _create_mqtt_client():
         return mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
     return mqtt.Client()
 
+
 class MQTTHandler:
     def __init__(self, command_callback=None):
         self.client = None
@@ -34,25 +35,40 @@ class MQTTHandler:
         self.port = 1883
         self.username = None
         self.password = None
+        self.use_tls = False
         self.discovery_prefix = "homeassistant"
         self.command_callback = command_callback
         self.running = False
         self._lock = threading.RLock()
 
+    def _get_connected_client(self):
+        """Return the active MQTT client safely under lock if connected."""
+        with self._lock:
+            client = self.client
+            if client and client.is_connected():
+                return client
+            return None
+
     def load_config(self):
-        """Load MQTT configuration from database."""
+        """Load MQTT configuration from database with safe type parsing."""
         self.enabled = db.get_setting("MQTT_ENABLED", "0") == "1"
         self.host = db.get_setting("MQTT_HOST")
-        self.port = int(db.get_setting("MQTT_PORT", "1883"))
+        raw_port = db.get_setting("MQTT_PORT", "1883")
+        try:
+            self.port = int(raw_port) if raw_port and str(raw_port).strip() else 1883
+        except (ValueError, TypeError):
+            logger.warning("⚠️ Invalid MQTT_PORT '%s', defaulting to 1883.", raw_port)
+            self.port = 1883
         self.username = db.get_setting("MQTT_USER")
         self.password = db.get_setting("MQTT_PASS")
-        self.discovery_prefix = db.get_setting("MQTT_DISCOVERY_PREFIX", "homeassistant")
+        self.use_tls = db.get_setting("MQTT_TLS", "0") == "1" or self.port == 8883
+        self.discovery_prefix = db.get_setting("MQTT_DISCOVERY_PREFIX", "homeassistant") or "homeassistant"
 
     def start(self):
         """Start the MQTT client if enabled."""
         with self._lock:
             self.load_config()
-            
+
             if not self.enabled:
                 if self.running:
                     self.stop()
@@ -63,47 +79,61 @@ class MQTTHandler:
                 return
 
             if self.running:
-                # If already running, we might need to reconnect if config changed
-                # For simplicity, we can restart
                 self.stop()
 
             try:
-                self.client = _create_mqtt_client()
+                client = _create_mqtt_client()
                 if self.username:
-                    self.client.username_pw_set(self.username, self.password)
-                
-                self.client.on_connect = self.on_connect
-                self.client.on_message = self.on_message
-                self.client.on_disconnect = self.on_disconnect
+                    client.username_pw_set(self.username, self.password)
+                if self.use_tls:
+                    client.tls_set()
 
+                # Last Will and Testament ensures HA sees offline state on crashes
+                client.will_set("routeghost/status", "offline", retain=True)
+                client.on_connect = self.on_connect
+                client.on_message = self.on_message
+                client.on_disconnect = self.on_disconnect
+
+                self.client = client
                 logger.info("🔹 Connecting to MQTT Broker at %s:%s...", self.host, self.port)
-                self.client.connect_async(self.host, self.port, 60)
-                self.client.loop_start()
+                client.connect_async(self.host, self.port, 60)
+                client.loop_start()
                 self.running = True
-                
+
             except Exception as e:
                 logger.error("❌ Failed to start MQTT client: %s", e)
+                self.client = None
                 self.running = False
 
     def stop(self):
-        """Stop the MQTT client."""
+        """Stop the MQTT client cleanly, flushing offline status before stopping the network loop."""
         with self._lock:
-            if self.client:
+            client = self.client
+            self.client = None
+            self.running = False
+            if client:
                 logger.info("🔹 Stopping MQTT client...")
                 try:
-                    self.remove_global_discovery()
+                    if client.is_connected():
+                        client.publish("routeghost/status", "offline", retain=True)
+                        client.publish(f"{self.discovery_prefix}/button/routeghost/rotate_port/config", "", retain=True)
+                        client.publish(f"{self.discovery_prefix}/button/routeghost/all_on/config", "", retain=True)
+                        client.publish(f"{self.discovery_prefix}/button/routeghost/all_off/config", "", retain=True)
                 except Exception:
                     pass
-                self.client.loop_stop()
-                self.client.disconnect()
-                self.client = None
-            self.running = False
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+                try:
+                    client.loop_stop()
+                except Exception:
+                    pass
 
     def on_connect(self, client, userdata, flags, rc):
         if rc == 0:
             logger.info("✅ Connected to MQTT Broker")
             self.publish_all_discovery()
-            # Subscribe to all service command topics
             self.subscribe_all()
         else:
             logger.error("❌ MQTT Connection failed with code %s", rc)
@@ -119,7 +149,7 @@ class MQTTHandler:
             parts = msg.topic.split('/')
             if len(parts) >= 3 and parts[0] == "routeghost":
                 payload = msg.payload.decode().upper()
-                
+
                 # Service commands: routeghost/service/<service_id>/set
                 if len(parts) >= 4 and parts[1] == "service" and parts[3] == "set":
                     service_id = int(parts[2])
@@ -133,7 +163,7 @@ class MQTTHandler:
                         elif payload == "ROTATE":
                             logger.info("🔹 MQTT Command: Rotate Service %s", service_id)
                             self.command_callback(service_id, "ROTATE")
-                
+
                 # Global commands: routeghost/global/set
                 elif parts[1] == "global" and parts[2] == "set":
                     if self.command_callback:
@@ -144,31 +174,38 @@ class MQTTHandler:
         except Exception as e:
             logger.error("❌ Error handling MQTT message: %s", e)
 
+    def subscribe_service(self, service_id):
+        """Subscribe to command topic for a single service."""
+        client = self._get_connected_client()
+        if not client:
+            return
+        client.subscribe(f"routeghost/service/{service_id}/set")
+
     def subscribe_all(self):
         """Subscribe to command topics for all services and global commands."""
-        if not self.client or not self.client.is_connected():
+        client = self._get_connected_client()
+        if not client:
             return
-            
-        # Subscribe to global commands
-        self.client.subscribe("routeghost/global/set")
 
-        # Subscribe to service commands
+        client.subscribe("routeghost/global/set")
         services = db.get_all_services()
         for service in services:
-            topic = f"routeghost/service/{service['id']}/set"
-            self.client.subscribe(topic)
+            client.subscribe(f"routeghost/service/{service['id']}/set")
 
     def publish_discovery(self, service):
-        """Publish Home Assistant Discovery config for a service."""
-        if not self.client or not self.client.is_connected():
+        """Publish Home Assistant Discovery config and subscribe to commands for a service."""
+        client = self._get_connected_client()
+        if not client:
             return
 
         service_id = service['id']
         unique_id = f"routeghost_service_{service_id}"
-        
+
+        # Ensure command topic is subscribed immediately for newly created services
+        client.subscribe(f"routeghost/service/{service_id}/set")
+
         # 1. Switch for Service Control
         topic = f"{self.discovery_prefix}/switch/routeghost/{service_id}/config"
-        
         payload = {
             "name": f"RouteGhost {service['name']}",
             "unique_id": unique_id,
@@ -181,11 +218,10 @@ class MQTTHandler:
                 "name": "RouteGhost Manager",
                 "manufacturer": "RouteGhost",
                 "model": "RouteGhost Gateway",
-                "sw_version": _get_app_version() 
+                "sw_version": _get_app_version()
             }
         }
-        
-        self.client.publish(topic, json.dumps(payload), retain=True)
+        client.publish(topic, json.dumps(payload), retain=True)
 
         # 2. Button for URL Rotation
         rotate_topic = f"{self.discovery_prefix}/button/routeghost/{service_id}_rotate/config"
@@ -200,18 +236,17 @@ class MQTTHandler:
                 "identifiers": ["routeghost_main"]
             }
         }
-        self.client.publish(rotate_topic, json.dumps(rotate_payload), retain=True)
-        
-        # Publish current state and attributes immediately
+        client.publish(rotate_topic, json.dumps(rotate_payload), retain=True)
+
         is_active = service['enabled'] == 1
         self.publish_state(service, is_active)
 
     def publish_global_discovery(self):
         """Publish discovery for global buttons (Rotate Port, All On, All Off)."""
-        if not self.client or not self.client.is_connected():
+        client = self._get_connected_client()
+        if not client:
             return
 
-        # 1. Rotate Port Button
         rotate_port_topic = f"{self.discovery_prefix}/button/routeghost/rotate_port/config"
         rotate_port_payload = {
             "name": "Rotate Firewall Port",
@@ -228,9 +263,8 @@ class MQTTHandler:
                 "sw_version": _get_app_version()
             }
         }
-        self.client.publish(rotate_port_topic, json.dumps(rotate_port_payload), retain=True)
+        client.publish(rotate_port_topic, json.dumps(rotate_port_payload), retain=True)
 
-        # 2. All On Button
         all_on_topic = f"{self.discovery_prefix}/button/routeghost/all_on/config"
         all_on_payload = {
             "name": "Turn All Services ON",
@@ -239,11 +273,10 @@ class MQTTHandler:
             "payload_press": "ALL_ON",
             "icon": "mdi:play-all",
             "availability_topic": "routeghost/status",
-            "device": { "identifiers": ["routeghost_main"] }
+            "device": {"identifiers": ["routeghost_main"]}
         }
-        self.client.publish(all_on_topic, json.dumps(all_on_payload), retain=True)
+        client.publish(all_on_topic, json.dumps(all_on_payload), retain=True)
 
-        # 3. All Off Button
         all_off_topic = f"{self.discovery_prefix}/button/routeghost/all_off/config"
         all_off_payload = {
             "name": "Turn All Services OFF",
@@ -252,54 +285,49 @@ class MQTTHandler:
             "payload_press": "ALL_OFF",
             "icon": "mdi:stop-all",
             "availability_topic": "routeghost/status",
-            "device": { "identifiers": ["routeghost_main"] }
+            "device": {"identifiers": ["routeghost_main"]}
         }
-        self.client.publish(all_off_topic, json.dumps(all_off_payload), retain=True)
+        client.publish(all_off_topic, json.dumps(all_off_payload), retain=True)
 
     def publish_all_discovery(self):
         """Publish discovery for all services and availability."""
-        if not self.client or not self.client.is_connected():
+        client = self._get_connected_client()
+        if not client:
             return
-            
-        # Publish availability
-        self.client.publish("routeghost/status", "online", retain=True)
-        
-        # Global buttons
+
+        client.publish("routeghost/status", "online", retain=True)
         self.publish_global_discovery()
-        
+
         services = db.get_all_services()
         for service in services:
             self.publish_discovery(service)
 
     def remove_discovery(self, service_id):
         """Remove Home Assistant Discovery config for a service."""
-        if not self.client or not self.client.is_connected():
+        client = self._get_connected_client()
+        if not client:
             return
 
-        # Clear Switch
-        topic = f"{self.discovery_prefix}/switch/routeghost/{service_id}/config"
-        self.client.publish(topic, "", retain=True)
-
-        # Clear Rotate Button
-        rotate_topic = f"{self.discovery_prefix}/button/routeghost/{service_id}_rotate/config"
-        self.client.publish(rotate_topic, "", retain=True)
-        
-        # Also clear state and attributes
-        self.client.publish(f"routeghost/service/{service_id}/state", "", retain=True)
-        self.client.publish(f"routeghost/service/{service_id}/attributes", "", retain=True)
+        client.unsubscribe(f"routeghost/service/{service_id}/set")
+        client.publish(f"{self.discovery_prefix}/switch/routeghost/{service_id}/config", "", retain=True)
+        client.publish(f"{self.discovery_prefix}/button/routeghost/{service_id}_rotate/config", "", retain=True)
+        client.publish(f"routeghost/service/{service_id}/state", "", retain=True)
+        client.publish(f"routeghost/service/{service_id}/attributes", "", retain=True)
 
     def remove_global_discovery(self):
         """Clear global button discovery."""
-        if not self.client or not self.client.is_connected():
+        client = self._get_connected_client()
+        if not client:
             return
-            
-        self.client.publish(f"{self.discovery_prefix}/button/routeghost/rotate_port/config", "", retain=True)
-        self.client.publish(f"{self.discovery_prefix}/button/routeghost/all_on/config", "", retain=True)
-        self.client.publish(f"{self.discovery_prefix}/button/routeghost/all_off/config", "", retain=True)
+
+        client.publish(f"{self.discovery_prefix}/button/routeghost/rotate_port/config", "", retain=True)
+        client.publish(f"{self.discovery_prefix}/button/routeghost/all_on/config", "", retain=True)
+        client.publish(f"{self.discovery_prefix}/button/routeghost/all_off/config", "", retain=True)
 
     def publish_state(self, service_dict_or_id, is_active, healthy=None):
         """Publish state update and attributes for a service."""
-        if not self.client or not self.client.is_connected():
+        client = self._get_connected_client()
+        if not client:
             return
 
         if isinstance(service_dict_or_id, dict):
@@ -312,18 +340,15 @@ class MQTTHandler:
         if not service:
             return
 
-        # 1. Publish State
         topic = f"routeghost/service/{service_id}/state"
         state = "ON" if is_active else "OFF"
-        self.client.publish(topic, state, retain=True)
+        client.publish(topic, state, retain=True)
 
-        # 2. Publish Attributes
         attr_topic = f"routeghost/service/{service_id}/attributes"
-        
+
         current_url = "N/A"
         if service.get('current_hostname'):
             hostname = service['current_hostname']
-            # We omit the port because Cloudflare/VPS handles the rewrite to standard 443/80
             if service.get('current_port') == 80:
                 current_url = f"http://{hostname}"
             else:
@@ -341,12 +366,13 @@ class MQTTHandler:
             "current_url": current_url,
             "health": "Healthy" if (healthy if healthy is not None else True) else "Unhealthy"
         }
-        
-        self.client.publish(attr_topic, json.dumps(attributes), retain=True)
+
+        client.publish(attr_topic, json.dumps(attributes), retain=True)
 
     def reload(self):
         """Reload configuration and restart."""
         self.start()
+
 
 # Global instance
 mqtt_manager = MQTTHandler()

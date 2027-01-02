@@ -18,7 +18,9 @@ import hashlib
 import ipaddress
 import socket
 import re
-from functools import wraps
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import lru_cache, wraps
 from dotenv import load_dotenv
 from logging_config import setup_logging, get_logger
 from flask import Flask, jsonify, render_template, request, redirect, url_for, flash, session, has_request_context, make_response, g
@@ -55,7 +57,7 @@ from redirects import register_redirect_routes
 
 # Import DATA_DIR and SENSITIVE_SETTINGS
 from database import DATA_DIR
-from crypto_utils import SENSITIVE_SETTINGS
+from crypto_utils import SENSITIVE_SETTINGS, get_session_secret_key
 
 LOG_FILE = os.path.join(DATA_DIR, 'app.log')
 
@@ -73,8 +75,9 @@ setup_logging(log_dir=DATA_DIR)
 
 logger = get_logger("routeghost")
 
+@lru_cache(maxsize=1)
 def get_version():
-    """Read version from VERSION.txt"""
+    """Read version from VERSION.txt (cached for process lifetime)."""
     try:
         version_file = os.path.join(script_dir, 'VERSION.txt')
         if os.path.exists(version_file):
@@ -328,18 +331,25 @@ def validate_target_url(url):
             for entry in addr_info:
                 ip_str = entry[4][0]
                 ip_obj = ipaddress.ip_address(ip_str)
-                
+                # Unwrap IPv4-mapped IPv6 addresses (e.g., ::ffff:127.0.0.1, ::ffff:169.254.169.254)
+                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+                    ip_obj = ip_obj.ipv4_mapped
+
+                # Block unspecified (0.0.0.0, ::) which routes to localhost on Linux
+                if ip_obj.is_unspecified:
+                    raise ValueError("Unspecified addresses (0.0.0.0, ::) are not allowed")
+
                 # Block link-local (169.254.0.0/16, fe80::/10)
                 if ip_obj.is_link_local:
                     raise ValueError("Link-local addresses (169.254.x.x, fe80::) are not allowed")
-                
+
                 # Block loopback (127.0.0.0/8, ::1)
                 if ip_obj.is_loopback:
                     raise ValueError("Loopback addresses (localhost, 127.x.x.x, ::1) are not allowed")
-                
-                # Block multicast
-                if ip_obj.is_multicast:
-                    raise ValueError("Multicast addresses are not allowed")
+
+                # Block multicast and reserved ranges
+                if ip_obj.is_multicast or ip_obj.is_reserved:
+                    raise ValueError("Multicast and reserved addresses are not allowed")
             
             # Note: We allow private IPs (192.168.x.x, 10.x.x.x, 172.16-31.x.x, fd00::/8)
             # because this application is designed to proxy to internal services
@@ -358,24 +368,24 @@ def validate_target_url(url):
 
 # Locks for thread safety
 _cache_lock = threading.Lock()
+_redis_lock = threading.Lock()
 _auth_lock = threading.Lock()
 _service_ops_lock = threading.RLock()  # RLock because rotate_service calls turn_off + turn_on
 _shutdown_event = threading.Event()
 
 def request_shutdown(signum=None, frame=None):
-    """Signal handler for graceful shutdown."""
-    logger.info("%s", "🛑 Shutdown signal received, stopping background threads...")
+    """Signal handler / shutdown hook for graceful shutdown (async-signal-safe)."""
     _shutdown_event.set()
 
 def get_unifi_verify_ssl():
     """Check if UniFi TLS verification is enabled. Default: False for self-signed certs."""
-    return get_setting('UNIFI_VERIFY_SSL', '0') == '1'
+    return db.get_setting('UNIFI_VERIFY_SSL', '0') == '1'
 
 _redis_client = None
 _redis_config_hash = None
 
-def get_redis():
-    """Get a Redis connection with automatic retry and config-change detection."""
+def get_redis(socket_timeout=5, connect_timeout=5):
+    """Get a thread-safe Redis connection with config-change detection."""
     global _redis_client, _redis_config_hash
     try:
         redis_host = get_setting("REDIS_HOST")
@@ -385,117 +395,141 @@ def get_redis():
         redis_port_str = get_setting("REDIS_PORT", required=False)
         redis_port = int(redis_port_str) if redis_port_str else 6379
         redis_pass = get_setting("REDIS_PASS", required=False)
-
         config_key = f"{redis_host}:{redis_port}:{redis_pass or ''}"
-        if _redis_client and _redis_config_hash == config_key:
-            try:
-                _redis_client.ping()
-                return _redis_client
-            except redis.ConnectionError:
-                pass
 
-        client = redis.Redis(
-            host=redis_host,
-            port=redis_port,
-            password=redis_pass if redis_pass else None,
-            decode_responses=True,
-            socket_timeout=5,
-            socket_connect_timeout=5,
-        )
-        client.ping()
-        _redis_client = client
-        _redis_config_hash = config_key
-        return client
-    except Exception as e:
-        logger.error("%s", f"❌ Redis Connection Error: {e}")
-        _redis_client = None
-        _redis_config_hash = None
+        with _redis_lock:
+            if _redis_client is not None and _redis_config_hash == config_key:
+                return _redis_client
+
+            old_client = _redis_client
+            client = redis.Redis(
+                host=redis_host,
+                port=redis_port,
+                password=redis_pass if redis_pass else None,
+                decode_responses=True,
+                socket_timeout=socket_timeout,
+                socket_connect_timeout=connect_timeout,
+                health_check_interval=30,
+            )
+            client.ping()
+            _redis_client = client
+            _redis_config_hash = config_key
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            return client
+    except (redis.RedisError, ValueError, OSError) as e:
+        logger.error("Redis Connection Error: %s", e)
+        with _redis_lock:
+            old_client = _redis_client
+            _redis_client = None
+            _redis_config_hash = None
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                pass
         return None
 
 _public_ip_cache = {"ip": None, "timestamp": 0}
 _PUBLIC_IP_CACHE_TTL = 300  # 5 minutes
 
 def get_public_ip():
-    """Get the public IP, cached for 5 minutes to avoid repeated lookups."""
+    """Get the public IP, cached for 5 minutes and validated as a real IP address."""
     now = time.time()
     with _cache_lock:
         if _public_ip_cache["ip"] and now - _public_ip_cache["timestamp"] < _PUBLIC_IP_CACHE_TTL:
             return _public_ip_cache["ip"]
     try:
-        ip = requests.get("https://api.ipify.org", timeout=5).text
+        resp = requests.get("https://api.ipify.org", timeout=5)
+        resp.raise_for_status()
+        ip_text = resp.text.strip()
+        ipaddress.ip_address(ip_text)
         with _cache_lock:
-            _public_ip_cache["ip"] = ip
+            _public_ip_cache["ip"] = ip_text
             _public_ip_cache["timestamp"] = now
-        return ip
+        return ip_text
     except (requests.RequestException, ValueError) as e:
-        logger.warning("%s", f"⚠️ Failed to get public IP: {e}")
+        logger.warning("Failed to get public IP: %s", e)
         with _cache_lock:
             return _public_ip_cache["ip"] or "Unknown"
 
-# Rate limiting storage
+# Rate limiting storage: maps key -> list of (timestamp, expire_at) or timestamps
 LOGIN_ATTEMPTS = {}
+_RATE_LIMIT_MAX_KEYS = 5000
+
+_REDIS_RATE_LIMIT_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    return 0
+end
+redis.call('ZADD', key, now, member)
+redis.call('EXPIRE', key, window)
+return 1
+"""
 
 def check_rate_limit(ip_address, limit=5, window=60):
     """Thread-safe in-memory rate limiting (fallback when Redis unavailable)."""
     current_time = time.time()
-    
+
     with _cache_lock:
-        # Evict stale/expired entries to prevent memory leak
-        if len(LOGIN_ATTEMPTS) > 5000:
-            stale_ips = [ip for ip, ts in LOGIN_ATTEMPTS.items() if not ts or current_time - ts[-1] >= window]
-            for ip in stale_ips:
-                del LOGIN_ATTEMPTS[ip]
-            # Hard cap to prevent memory bloat if under high concurrent attacks
-            if len(LOGIN_ATTEMPTS) > 5000:
-                LOGIN_ATTEMPTS.clear()
-                
-        if ip_address not in LOGIN_ATTEMPTS:
-            LOGIN_ATTEMPTS[ip_address] = []
-        
-        # Filter out timestamps older than the window
-        LOGIN_ATTEMPTS[ip_address] = [t for t in LOGIN_ATTEMPTS[ip_address] if current_time - t < window]
-        
-        # Check if limit reached
-        if len(LOGIN_ATTEMPTS[ip_address]) >= limit:
+        # Evict expired entries without wiping active keys from longer windows
+        if len(LOGIN_ATTEMPTS) > _RATE_LIMIT_MAX_KEYS:
+            stale_keys = []
+            for k, entries in LOGIN_ATTEMPTS.items():
+                if not entries:
+                    stale_keys.append(k)
+                else:
+                    last = entries[-1]
+                    last_exp = last[1] if isinstance(last, tuple) else (last + window)
+                    if current_time >= last_exp:
+                        stale_keys.append(k)
+            for k in stale_keys:
+                del LOGIN_ATTEMPTS[k]
+            # If still over cap, evict oldest 10% instead of wiping all rate limits globally
+            if len(LOGIN_ATTEMPTS) > _RATE_LIMIT_MAX_KEYS:
+                ordered = sorted(
+                    LOGIN_ATTEMPTS.items(),
+                    key=lambda item: (item[1][-1][0] if isinstance(item[1][-1], tuple) else item[1][-1]) if item[1] else 0
+                )
+                evict_count = max(1, len(ordered) // 10)
+                for k, _ in ordered[:evict_count]:
+                    del LOGIN_ATTEMPTS[k]
+
+        existing = LOGIN_ATTEMPTS.get(ip_address, [])
+        active = []
+        for entry in existing:
+            ts = entry[0] if isinstance(entry, tuple) else entry
+            if current_time - ts < window:
+                active.append((ts, ts + window))
+        LOGIN_ATTEMPTS[ip_address] = active
+
+        if len(active) >= limit:
             return False
-        
-        # Add current attempt
-        LOGIN_ATTEMPTS[ip_address].append(current_time)
+
+        active.append((current_time, current_time + window))
         return True
 
 def check_rate_limit_redis(key_prefix, identifier, limit=5, window=60):
-    """Redis-backed rate limiting. Falls back to in-memory if Redis unavailable."""
+    """Atomic Redis-backed rate limiting with in-memory fallback."""
     r = get_redis()
     if r is None:
-        # Fallback to in-memory for the specific key
         return check_rate_limit(f"{key_prefix}:{identifier}", limit, window)
-    
+
     try:
         key = f"rate_limit:{key_prefix}:{identifier}"
-        pipe = r.pipeline()
         now = time.time()
-        window_start = now - window
         member = f"{now}:{uuid.uuid4().hex[:8]}"
-        
-        # Remove expired entries
-        pipe.zremrangebyscore(key, 0, window_start)
-        # Count current entries
-        pipe.zcard(key)
-        # Add current attempt with unique member to prevent same-timestamp collisions
-        pipe.zadd(key, {member: now})
-        # Set expiry on the key
-        pipe.expire(key, window)
-        
-        results = pipe.execute()
-        current_count = results[1]
-        
-        if current_count >= limit:
-            # Remove the attempt we just added since we're over limit
-            pipe.zrem(key, member)
-            pipe.execute()
-            return False
-        
-        return True
+        allowed = r.eval(_REDIS_RATE_LIMIT_LUA, 1, key, now, window, limit, member)
+        return bool(int(allowed))
     except Exception as e:
         logger.warning("Redis rate limit error: %s, falling back to in-memory", e)
         return check_rate_limit(f"{key_prefix}:{identifier}", limit, window)
@@ -616,23 +650,39 @@ def count_active_routers():
         return 0
     return sum(1 for _ in r.scan_iter("traefik/http/routers/*/rule"))
 
-def cf_request(method, endpoint, data=None, timeout=15):
+_CF_ZONE_ID_RE = re.compile(r"^[a-fA-F0-9]{32}$")
+_DOMAIN_ROOT_RE = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
+_HOST_PORT_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$")
+
+def _validate_host_str(host):
+    """Validate a hostname or IP[:port] without schemes, paths, or whitespace."""
+    if not host or not isinstance(host, str):
+        return False
+    h = host.strip()
+    if not h or len(h) > 255 or "/" in h or "?" in h or "#" in h or "@" in h:
+        return False
+    return bool(_HOST_PORT_RE.match(h))
+
+def cf_request(method, endpoint, data=None, params=None, timeout=15):
     cf_token = get_setting("CF_API_TOKEN")
-    cf_zone_id = get_setting("CF_ZONE_ID")
-    
+    cf_zone_id = (get_setting("CF_ZONE_ID") or "").strip()
+
     if not cf_token or not cf_zone_id:
-        logger.error("%s", "❌ Cloudflare settings not configured")
+        logger.error("Cloudflare settings not configured")
         return None
-    
+    if not _CF_ZONE_ID_RE.match(cf_zone_id):
+        logger.error("Invalid Cloudflare Zone ID format")
+        return None
+
     headers = {
         "Authorization": f"Bearer {cf_token}",
         "Content-Type": "application/json"
     }
     url = f"https://api.cloudflare.com/client/v4/zones/{cf_zone_id}/{endpoint}"
     try:
-        response = requests.request(method, url, headers=headers, json=data, timeout=timeout)
+        response = requests.request(method, url, headers=headers, json=data, params=params, timeout=timeout)
         if not response.ok:
-            logger.error("%s", f"❌ Cloudflare Error ({endpoint}): {response.text}")
+            logger.error("Cloudflare Error (%s): HTTP %s", endpoint, response.status_code)
             return None
         return response.json()
     except (requests.RequestException, ValueError) as e:
@@ -680,218 +730,187 @@ def logout_unifi(session, base_url):
         pass
 
 def unifi_request(session, method, url, **kwargs):
-    """Makes a request to UniFi with retry logic for rate limits (429)."""
+    """Makes a request to UniFi with bounded retry logic for rate limits (429)."""
     if 'timeout' not in kwargs:
-        kwargs['timeout'] = 15
+        kwargs['timeout'] = 10
 
-    for attempt in range(5):
+    max_attempts = 3
+    for attempt in range(max_attempts):
         try:
             resp = session.request(method, url, **kwargs)
-            if resp.status_code == 429:
-                wait_time = (attempt + 1) * 4
-                logger.warning("%s", f"   ⚠️ UniFi Rate Limit (429). Retrying in {wait_time}s...")
+            if resp.status_code == 429 and attempt < max_attempts - 1:
+                wait_time = (attempt + 1) * 2
+                logger.warning("UniFi Rate Limit (429). Retrying in %ss...", wait_time)
                 time.sleep(wait_time)
                 continue
             return resp
         except (requests.exceptions.RequestException, socket.timeout) as e:
-            if attempt == 4:
-                logger.error("%s", f"❌ UniFi Request Failed: {e}")
+            if attempt == max_attempts - 1:
+                logger.error("UniFi Request Failed: %s", e)
                 return None
-            time.sleep(2)
+            time.sleep(1)
     return None
 
 def login_unifi_with_retry(session, base_url, username, password):
     """Logs into UniFi with retry logic for rate limits."""
     return unifi_request(session, "POST", f"{base_url}/api/auth/login", json={"username": username, "password": password})
 
+@contextmanager
+def unifi_session_context(session=None, base_url=None):
+    """Context manager for authenticated UniFi sessions; guarantees logout on exit."""
+    if session is not None and base_url is not None:
+        yield session, base_url
+        return
+
+    unifi_host = (get_setting("UNIFI_HOST", required=False) or "").strip()
+    unifi_user = get_setting("UNIFI_USER", required=False)
+    unifi_pass = get_setting("UNIFI_PASS", required=False)
+
+    if not all([unifi_host, unifi_user, unifi_pass]) or not _validate_host_str(unifi_host):
+        yield None, None
+        return
+
+    url = f"https://{unifi_host}"
+    sess = requests.Session()
+    sess.verify = get_unifi_verify_ssl()
+    logged_in = False
+    try:
+        resp = login_unifi_with_retry(sess, url, unifi_user, unifi_pass)
+        if not resp or resp.status_code != 200:
+            if resp:
+                logger.error("UniFi Login Failed: HTTP %s", resp.status_code)
+            yield None, None
+            return
+        logged_in = True
+        csrf_token = resp.headers.get("x-csrf-token")
+        if csrf_token:
+            sess.headers.update({"X-CSRF-Token": csrf_token})
+        yield sess, url
+    finally:
+        if logged_in:
+            logout_unifi(sess, url)
+        sess.close()
+
+def _resolve_first_ip(hostname):
+    """Resolve hostname to an IP string supporting both IPv4 and IPv6."""
+    addr_info = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if not addr_info:
+        raise socket.gaierror(f"Could not resolve {hostname}")
+    return addr_info[0][4][0]
+
+def _is_ip_in_cidr(ip_str, cidr_str):
+    """Check if IP is within CIDR (strict=False handles host bits safely)."""
+    if not cidr_str:
+        return False
+    try:
+        return ipaddress.ip_address(ip_str) in ipaddress.ip_network(cidr_str, strict=False)
+    except (ValueError, TypeError):
+        return False
+
+def _collect_desired_unifi_members(services, traefik_lan):
+    """Collect desired UniFi IP and port group members for enabled UniFi services."""
+    desired_ips = set()
+    desired_ports = set()
+    for service in services:
+        if not service['enabled'] or routing.get_routing_mode(service) != 'unifi':
+            continue
+        try:
+            parsed = urlparse(service['target_url'])
+            if not parsed.netloc:
+                continue
+            hostname = parsed.hostname
+            port = parsed.port or (80 if parsed.scheme == 'http' else 443 if parsed.scheme == 'https' else None)
+            if hostname and port:
+                ip = _resolve_first_ip(hostname)
+                if not _is_ip_in_cidr(ip, traefik_lan):
+                    desired_ips.add(ip)
+                    desired_ports.add(str(port))
+        except Exception as e:
+            logger.warning("Error parsing service %s: %s", service['name'], e)
+    return desired_ips, desired_ports
+
+def _update_unifi_firewall_group(session, base_url, group, group_name, desired_members, label):
+    """Update a single UniFi firewall group and verify propagation."""
+    if not group:
+        logger.warning("Warning: %s '%s' not found in UniFi", label, group_name)
+        return
+
+    current_members = set(group.get("members", []) or group.get("group_members", []))
+    if current_members == desired_members:
+        return
+
+    headers = {}
+    if session.headers.get("X-CSRF-Token"):
+        headers["X-CSRF-Token"] = session.headers.get("X-CSRF-Token")
+
+    payload = {
+        "_id": group["_id"],
+        "name": group["name"],
+        "group_type": group["group_type"],
+        "group_members": list(desired_members),
+    }
+    if "site_id" in group:
+        payload["site_id"] = group["site_id"]
+
+    resp = unifi_request(
+        session,
+        "PUT",
+        f"{base_url}/proxy/network/api/s/default/rest/firewallgroup/{group['_id']}",
+        json=payload,
+        headers=headers,
+    )
+    if not resp or resp.status_code != 200:
+        msg = resp.text if resp else "No response"
+        logger.error("Failed to update %s '%s': %s", label, group_name, msg)
+        return
+
+    logger.info("Updated %s '%s': %s", label, group_name, list(desired_members))
+    for attempt in range(2):
+        time.sleep(1)
+        verify_resp = unifi_request(
+            session,
+            "GET",
+            f"{base_url}/proxy/network/api/s/default/rest/firewallgroup/{group['_id']}",
+        )
+        if verify_resp and verify_resp.status_code == 200:
+            data_list = verify_resp.json().get("data") or []
+            verified_data = data_list[0] if data_list else {}
+            members_after = set(verified_data.get("members", []) or verified_data.get("group_members", []))
+            if members_after == desired_members:
+                logger.info("Verification passed for %s '%s'", label, group_name)
+                return
+        logger.warning("Verification attempt %d/2 failed for %s '%s'", attempt + 1, label, group_name)
+    logger.error("Verification failed for %s '%s' after retries", label, group_name)
+
 def sync_unifi_groups(session=None, base_url=None):
-    """
-    Syncs active service IPs and Ports to UniFi Firewall Groups.
-    """
-    # Check if configured
+    """Syncs active UniFi service IPs and Ports to UniFi Firewall Groups."""
     ip_group_name = get_setting("UNIFI_IP_GROUP_NAME", required=False)
     port_group_name = get_setting("UNIFI_PORT_GROUP_NAME", required=False)
     traefik_lan = get_setting("TRAEFIK_LAN_CIDR", required=False)
-    
+
     if not ip_group_name or not port_group_name:
         return
-        
-    logger.info("%s", "🔹 Syncing UniFi Firewall Groups...")
-    
-    # 1. Calculate desired state from enabled services
-    services = db.get_all_services()
-    desired_ips = set()
-    desired_ports = set()
-    
-    for service in services:
-        if service['enabled']:
-            try:
-                # Parse target URL to get IP and Port
-                parsed = urlparse(service['target_url'])
-                if not parsed.netloc:
-                    continue
-                    
-                hostname = parsed.hostname
-                port = parsed.port
-                
-                # Default ports
-                if not port:
-                    if parsed.scheme == 'http':
-                        port = 80
-                    elif parsed.scheme == 'https':
-                        port = 443
-                
-                if hostname and port:
-                    # Resolve hostname to IP
-                    ip = socket.gethostbyname(hostname)
-                    
-                    # Check if IP is in Traefik LAN (exclude if so)
-                    in_lan = False
-                    if traefik_lan:
-                        try:
-                            if ipaddress.ip_address(ip) in ipaddress.ip_network(traefik_lan):
-                                in_lan = True
-                        except (ValueError, TypeError):
-                            pass
-                    
-                    if not in_lan:
-                        desired_ips.add(ip)
-                        desired_ports.add(str(port))
-            except Exception as e:
-                logger.warning("%s", f"   ⚠️ Error parsing service {service['name']}: {e}")
-    
-    # 2. Update UniFi
-    own_session = False
-    if session is None:
-        unifi_host = get_setting("UNIFI_HOST")
-        unifi_user = get_setting("UNIFI_USER")
-        unifi_pass = get_setting("UNIFI_PASS")
-        
-        if not all([unifi_host, unifi_user, unifi_pass]):
-            return
-            
-        base_url = f"https://{unifi_host}"
-        session = requests.Session()
-        session.verify = get_unifi_verify_ssl()
-        own_session = True
-    
+
+    logger.info("Syncing UniFi Firewall Groups...")
+    desired_ips, desired_ports = _collect_desired_unifi_members(db.get_all_services(), traefik_lan)
+
     try:
-        if own_session:
-            # Login
-            resp = login_unifi_with_retry(session, base_url, unifi_user, unifi_pass)
-            
-            if not resp or resp.status_code != 200:
-                if resp:
-                    logger.error("%s", f"❌ UniFi Login Failed: HTTP {resp.status_code}")
+        with unifi_session_context(session=session, base_url=base_url) as (sess, url):
+            if not sess:
                 return
-                
-            csrf_token = resp.headers.get("x-csrf-token")
-            if csrf_token:
-                session.headers.update({"X-CSRF-Token": csrf_token})
-        
-        # Ensure headers are prepared for PUT requests
-        headers = {}
-        if session.headers.get("X-CSRF-Token"):
-            headers["X-CSRF-Token"] = session.headers.get("X-CSRF-Token")
 
-        # Get Firewall Groups
-        resp = unifi_request(session, "GET", f"{base_url}/proxy/network/api/s/default/rest/firewallgroup")
-        if not resp or resp.status_code != 200:
-            return
-            
-        groups = resp.json().get("data", [])
-        
-        # Update IP Group
-        ip_group = next((g for g in groups if g.get("name") == ip_group_name), None)
-        if ip_group:
-            # UniFi GET returns 'members', but PUT expects 'group_members'
-            current_members = set(ip_group.get("members", []) or ip_group.get("group_members", []))
-            if current_members != desired_ips:
-                # Construct payload based on Art-of-WiFi client structure
-                payload = {
-                    "_id": ip_group["_id"],
-                    "name": ip_group["name"],
-                    "group_type": ip_group["group_type"],
-                    "group_members": list(desired_ips)
-                }
-                if "site_id" in ip_group:
-                    payload["site_id"] = ip_group["site_id"]
+            resp = unifi_request(sess, "GET", f"{url}/proxy/network/api/s/default/rest/firewallgroup")
+            if not resp or resp.status_code != 200:
+                return
 
-                resp = unifi_request(session, "PUT", f"{base_url}/proxy/network/api/s/default/rest/firewallgroup/{ip_group['_id']}", json=payload, headers=headers)
-                if resp and resp.status_code == 200:
-                    logger.info("%s", f"   Updated IP Group '{ip_group_name}': {list(desired_ips)}")
-                    # Verification with retry for eventual consistency
-                    verified = False
-                    for attempt in range(3):
-                        time.sleep(2) # Wait for propagation
-                        verify_resp = unifi_request(session, "GET", f"{base_url}/proxy/network/api/s/default/rest/firewallgroup/{ip_group['_id']}")
-                        if verify_resp and verify_resp.status_code == 200:
-                            verified_data = verify_resp.json().get("data", [{}])[0]
-                            current_members_after_update = set(verified_data.get("members", []) or verified_data.get("group_members", []))
-                            if current_members_after_update == desired_ips:
-                                logger.info("%s", f"   ✅ Verification: Group now contains {list(desired_ips)}")
-                                verified = True
-                                break
-                            else:
-                                logger.warning("%s", f"   ⚠️ Verification attempt {attempt + 1}/3 failed: Group members do not match desired state.")
-                        else:
-                            logger.warning("%s", f"   ⚠️ Verification attempt {attempt + 1}/3 failed: Could not fetch group details.")
-                    if not verified:
-                        logger.error("%s", f"   ❌ Verification failed for IP Group '{ip_group_name}' after multiple attempts.")
-                else:
-                    msg = resp.text if resp else "No response"
-                    logger.error("%s", f"   ❌ Failed to update IP Group '{ip_group_name}': {msg}")
-        else:
-            logger.warning("%s", f"   ⚠️ Warning: IP Group '{ip_group_name}' not found in UniFi")
-            
-        # Update Port Group
-        port_group = next((g for g in groups if g.get("name") == port_group_name), None)
-        if port_group:
-            # UniFi GET returns 'members', but PUT expects 'group_members'
-            current_members = set(port_group.get("members", []) or port_group.get("group_members", []))
-            if current_members != desired_ports:
-                # Construct payload based on Art-of-WiFi client structure
-                payload = {
-                    "_id": port_group["_id"],
-                    "name": port_group["name"],
-                    "group_type": port_group["group_type"],
-                    "group_members": list(desired_ports)
-                }
-                if "site_id" in port_group:
-                    payload["site_id"] = port_group["site_id"]
+            groups = resp.json().get("data", [])
+            ip_group = next((g for g in groups if g.get("name") == ip_group_name), None)
+            port_group = next((g for g in groups if g.get("name") == port_group_name), None)
 
-                resp = unifi_request(session, "PUT", f"{base_url}/proxy/network/api/s/default/rest/firewallgroup/{port_group['_id']}", json=payload, headers=headers)
-                if resp and resp.status_code == 200:
-                    logger.info("%s", f"   Updated Port Group '{port_group_name}': {list(desired_ports)}")
-                    # Verification with retry for eventual consistency
-                    verified = False
-                    for attempt in range(3):
-                        time.sleep(2) # Wait for propagation
-                        verify_resp = unifi_request(session, "GET", f"{base_url}/proxy/network/api/s/default/rest/firewallgroup/{port_group['_id']}")
-                        if verify_resp and verify_resp.status_code == 200:
-                            verified_data = verify_resp.json().get("data", [{}])[0]
-                            current_members_after_update = set(verified_data.get("members", []) or verified_data.get("group_members", []))
-                            if current_members_after_update == desired_ports:
-                                logger.info("%s", f"   ✅ Verification: Group now contains {list(desired_ports)}")
-                                verified = True
-                                break
-                            else:
-                                logger.warning("%s", f"   ⚠️ Verification attempt {attempt + 1}/3 failed: Group members do not match desired state.")
-                        else:
-                            logger.warning("%s", f"   ⚠️ Verification attempt {attempt + 1}/3 failed: Could not fetch group details.")
-                    if not verified:
-                        logger.error("%s", f"   ❌ Verification failed for Port Group '{port_group_name}' after multiple attempts.")
-                else:
-                    msg = resp.text if resp else "No response"
-                    logger.error("%s", f"   ❌ Failed to update Port Group '{port_group_name}': {msg}")
-        else:
-            logger.warning("%s", f"   ⚠️ Warning: Port Group '{port_group_name}' not found in UniFi")
-            
+            _update_unifi_firewall_group(sess, url, ip_group, ip_group_name, desired_ips, "IP Group")
+            _update_unifi_firewall_group(sess, url, port_group, port_group_name, desired_ports, "Port Group")
     except Exception as e:
-        logger.error("%s", f"❌ Error syncing UniFi groups: {e}")
-    finally:
-        if own_session:
-            logout_unifi(session, base_url)
+        logger.error("Error syncing UniFi groups: %s", e)
 
 # ================= UNIFI LOGIC =================
 
@@ -904,7 +923,9 @@ def _test_service_firewall(service_id):
     if not service['enabled']:
         return {"info": "Service is disabled, so firewall rules do not apply."}
 
-    # Get UniFi settings
+    if routing.get_routing_mode(service) != 'unifi':
+        return {"info": "Service uses VPS routing mode; UniFi firewall group rules do not apply."}
+
     firewall_type = get_setting("FIREWALL_TYPE", required=False)
     if firewall_type != "unifi":
         return {"info": f"Firewall type is '{firewall_type}', not 'unifi'. No test performed."}
@@ -919,346 +940,232 @@ def _test_service_firewall(service_id):
     if not all([ip_group_name, port_group_name, unifi_host, unifi_user, unifi_pass]):
         return {"error": "UniFi firewall groups or credentials are not fully configured.", "status_code": 400}
 
-    # 1. Determine expected state for the specific service
     try:
         parsed = urlparse(service['target_url'])
         hostname = parsed.hostname
-        port = parsed.port
-        if not port:
-            port = 80 if parsed.scheme == 'http' else 443
-        
+        port = parsed.port or (80 if parsed.scheme == 'http' else 443)
         if not hostname:
             return {"error": "Could not parse hostname from service target URL.", "status_code": 400}
-
-        service_ip = socket.gethostbyname(hostname)
+        service_ip = _resolve_first_ip(hostname)
         service_port = str(port)
     except Exception as e:
         logger.warning("Failed to resolve service IP/port: %s", e)
         return {"error": "Failed to resolve service IP or port.", "status_code": 500}
 
-    # 2. Recalculate the complete desired state for all services
-    all_services = db.get_all_services()
-    overall_desired_ips = set()
-    overall_desired_ports = set()
-
-    for s in all_services:
-        if s['enabled']:
-            try:
-                s_parsed = urlparse(s['target_url'])
-                s_hostname, s_port = s_parsed.hostname, s_parsed.port
-                if not s_port:
-                    s_port = 80 if s_parsed.scheme == 'http' else 443
-                
-                if s_hostname and s_port:
-                    s_ip = socket.gethostbyname(s_hostname)
-                    s_in_lan = False
-                    if traefik_lan:
-                        if ipaddress.ip_address(s_ip) in ipaddress.ip_network(traefik_lan):
-                            s_in_lan = True
-                    
-                    if not s_in_lan:
-                        overall_desired_ips.add(s_ip)
-                        overall_desired_ports.add(str(s_port))
-            except Exception:
-                continue # Ignore services that can't be resolved
-
-    # 3. Connect to UniFi and get current state
-    base_url = f"https://{unifi_host}"
-    session = requests.Session()
-    session.verify = get_unifi_verify_ssl()
+    _, overall_desired_ports = _collect_desired_unifi_members(db.get_all_services(), traefik_lan)
     results = {}
-    
+
     try:
-        resp = login_unifi_with_retry(session, base_url, unifi_user, unifi_pass)
-        if not resp or resp.status_code != 200:
-            return {"error": f"UniFi Login Failed: HTTP {resp.status_code if resp else 'N/A'}", "status_code": 500}
+        with unifi_session_context() as (sess, url):
+            if not sess:
+                return {"error": "UniFi Login Failed.", "status_code": 500}
 
-        csrf_token = resp.headers.get("x-csrf-token")
-        if csrf_token:
-            session.headers.update({"X-CSRF-Token": csrf_token})
+            resp = unifi_request(sess, "GET", f"{url}/proxy/network/api/s/default/rest/firewallgroup")
+            if not resp or resp.status_code != 200:
+                return {"error": "Failed to fetch firewall groups from UniFi.", "status_code": 500}
 
-        resp = session.get(f"{base_url}/proxy/network/api/s/default/rest/firewallgroup", timeout=10)
-        if resp.status_code != 200:
-            return {"error": "Failed to fetch firewall groups from UniFi.", "status_code": 500}
-        
-        groups = resp.json().get("data", [])
-        ip_group = next((g for g in groups if g.get("name") == ip_group_name), None)
-        port_group = next((g for g in groups if g.get("name") == port_group_name), None)
-        
-        # 4. Perform checks
-        
-        # IP Check
-        service_in_lan = False
-        if traefik_lan:
-            service_in_lan = ipaddress.ip_address(service_ip) in ipaddress.ip_network(traefik_lan)
+            groups = resp.json().get("data", [])
+            ip_group = next((g for g in groups if g.get("name") == ip_group_name), None)
+            port_group = next((g for g in groups if g.get("name") == port_group_name), None)
 
-        if not ip_group:
-            results["ip_check"] = {"status": "fail", "message": f"IP Group '{ip_group_name}' not found."}
-        else:
-            current_ips = set(ip_group.get("members", []) or ip_group.get("group_members", []))
-            if service_in_lan:
-                if service_ip in current_ips:
-                    results["ip_check"] = {"status": "fail", "message": f"IP {service_ip} should be excluded (in LAN) but was found in the group."}
+            service_in_lan = _is_ip_in_cidr(service_ip, traefik_lan)
+
+            if not ip_group:
+                results["ip_check"] = {"status": "fail", "message": f"IP Group '{ip_group_name}' not found."}
+            else:
+                current_ips = set(ip_group.get("members", []) or ip_group.get("group_members", []))
+                if service_in_lan:
+                    if service_ip in current_ips:
+                        results["ip_check"] = {"status": "fail", "message": f"IP {service_ip} should be excluded (in LAN) but was found in the group."}
+                    else:
+                        results["ip_check"] = {"status": "ok", "message": f"IP {service_ip} is correctly excluded from the group."}
                 else:
-                    results["ip_check"] = {"status": "ok", "message": f"IP {service_ip} is correctly excluded from the group."}
-            else: # Not in LAN
-                if service_ip in current_ips:
-                    results["ip_check"] = {"status": "ok", "message": f"IP {service_ip} is correctly present in the group."}
-                else:
-                    results["ip_check"] = {"status": "fail", "message": f"IP {service_ip} is missing from the group."}
+                    if service_ip in current_ips:
+                        results["ip_check"] = {"status": "ok", "message": f"IP {service_ip} is correctly present in the group."}
+                    else:
+                        results["ip_check"] = {"status": "fail", "message": f"IP {service_ip} is missing from the group."}
 
-        # Port Check
-        if not port_group:
-            results["port_check"] = {"status": "fail", "message": f"Port Group '{port_group_name}' not found."}
-        else:
-            current_ports = set(port_group.get("members", []) or port_group.get("group_members", []))
-            port_should_be_present = service_port in overall_desired_ports
-
-            if port_should_be_present:
-                if service_port in current_ports:
-                    results["port_check"] = {"status": "ok", "message": f"Port {service_port} is correctly present in the group."}
+            if not port_group:
+                results["port_check"] = {"status": "fail", "message": f"Port Group '{port_group_name}' not found."}
+            else:
+                current_ports = set(port_group.get("members", []) or port_group.get("group_members", []))
+                port_should_be_present = service_port in overall_desired_ports
+                if port_should_be_present:
+                    if service_port in current_ports:
+                        results["port_check"] = {"status": "ok", "message": f"Port {service_port} is correctly present in the group."}
+                    else:
+                        results["port_check"] = {"status": "fail", "message": f"Port {service_port} should be in the group, but is missing."}
                 else:
-                    results["port_check"] = {"status": "fail", "message": f"Port {service_port} should be in the group, but is missing."}
-            else: # Port should not be present
-                if service_port in current_ports:
-                    results["port_check"] = {"status": "fail", "message": f"Port {service_port} should be excluded, but was found in the group."}
-                else:
-                    results["port_check"] = {"status": "ok", "message": f"Port {service_port} is correctly excluded from the group."}
-
+                    if service_port in current_ports:
+                        results["port_check"] = {"status": "fail", "message": f"Port {service_port} should be excluded, but was found in the group."}
+                    else:
+                        results["port_check"] = {"status": "ok", "message": f"Port {service_port} is correctly excluded from the group."}
     except Exception as e:
         logger.error("Unexpected error during firewall test: %s", e)
         return {"error": "An unexpected error occurred during the firewall test.", "status_code": 500}
-    finally:
-        if session:
-            logout_unifi(session, base_url)
-    
+
     return results
 
 def check_unifi_rule(session=None, base_url=None):
-    """Reads the current status of the UniFi Port Forward rule.
-    
-    Returns:
-        dict: {"enabled": bool, "port": int or None} or None if not available
-              port can be None if 'dst_port' is not set in the rule
-    """
-    # Check if firewall control is enabled
+    """Reads the current status of the UniFi Port Forward rule."""
     firewall_type = get_setting("FIREWALL_TYPE", required=False)
     if firewall_type == "none":
         return None
-    
-    # Check cache first
+
     with _cache_lock:
         if time.time() - UNIFI_STATUS_CACHE["timestamp"] < UNIFI_STATUS_CACHE["ttl"]:
             return UNIFI_STATUS_CACHE["data"]
-    
+
     unifi_rule_name = get_setting("UNIFI_RULE_NAME", required=False)
-    
     if not unifi_rule_name:
         return None
-    
-    own_session = False
-    if session is None:
-        unifi_host = get_setting("UNIFI_HOST", required=False)
-        unifi_user = get_setting("UNIFI_USER", required=False)
-        unifi_pass = get_setting("UNIFI_PASS", required=False)
-        if not all([unifi_host, unifi_user, unifi_pass]):
-            return None
-        base_url = f"https://{unifi_host}"
-        session = requests.Session()
-        session.verify = get_unifi_verify_ssl()
-        own_session = True
 
     try:
-        if own_session:
-            # Login
-            resp = login_unifi_with_retry(session, base_url, unifi_user, unifi_pass)
-            if not resp or resp.status_code != 200:
-                return None # Login failed
+        with unifi_session_context(session=session, base_url=base_url) as (sess, url):
+            if not sess:
+                return None
 
-        # Fetch Rules
-        pf_url = f"{base_url}/proxy/network/api/s/default/rest/portforward"
-        resp = session.get(pf_url, timeout=5)
-        rules = resp.json().get("data", [])
-        
-        target_rule = next((r for r in rules if r.get("name") == unifi_rule_name), None)
-        if target_rule:
-            # Convert port to int for consistent comparison, with error handling
-            dst_port = target_rule.get("dst_port")
-            port = None
-            if dst_port:
-                try:
-                    port = int(dst_port)
-                except (ValueError, TypeError):
-                    # If conversion fails, log and leave as None
-                    logger.warning("%s", f"⚠️ Warning: Invalid port value '{dst_port}' in UniFi rule")
-            
-            result = {
-                "enabled": target_rule["enabled"],
-                "port": port
-            }
-            
-            # Update cache
-            with _cache_lock:
-                UNIFI_STATUS_CACHE["data"] = result
-                UNIFI_STATUS_CACHE["timestamp"] = time.time()
-            return result
-        
-    except Exception:
-        return None # Connection error
-    finally:
-        if own_session:
-            logout_unifi(session, base_url)
+            pf_url = f"{url}/proxy/network/api/s/default/rest/portforward"
+            resp = unifi_request(sess, "GET", pf_url, timeout=5)
+            if not resp or resp.status_code != 200:
+                return None
+            rules = resp.json().get("data", [])
+
+            target_rule = next((r for r in rules if r.get("name") == unifi_rule_name), None)
+            if target_rule:
+                dst_port = target_rule.get("dst_port")
+                port = None
+                if dst_port:
+                    try:
+                        port = int(dst_port)
+                    except (ValueError, TypeError):
+                        logger.warning("Invalid port value '%s' in UniFi rule", dst_port)
+
+                result = {
+                    "enabled": target_rule["enabled"],
+                    "port": port,
+                }
+                with _cache_lock:
+                    UNIFI_STATUS_CACHE["data"] = result
+                    UNIFI_STATUS_CACHE["timestamp"] = time.time()
+                return result
+    except Exception as e:
+        logger.warning("Error checking UniFi rule: %s", e)
+        return None
+    return None
 
 def toggle_unifi(enable_rule, forward_port=None, session=None, base_url=None):
-    """
-    Logs into UDM Pro and toggles the Port Forwarding Rule.
-    
-    Args:
-        enable_rule: Boolean to enable/disable the rule
-        forward_port: Optional port number to update in the rule
-    """
-    # Invalidate cache since we are changing state
+    """Logs into UDM Pro and toggles the Port Forwarding Rule."""
     invalidate_unifi_cache()
 
-    # Check if firewall control is enabled
     firewall_type = get_setting("FIREWALL_TYPE", required=False)
     if firewall_type == "none":
-        logger.warning("%s", "⚠️ Firewall control disabled, skipping firewall control")
+        logger.warning("Firewall control disabled, skipping firewall control")
         return True
-    
+
     unifi_rule_name = get_setting("UNIFI_RULE_NAME", required=False)
-    
     if not unifi_rule_name:
-        logger.warning("%s", "⚠️ UniFi settings not configured, skipping firewall control")
+        logger.warning("UniFi settings not configured, skipping firewall control")
         return True
-    
-    own_session = False
+
     if session is None:
         unifi_host = get_setting("UNIFI_HOST", required=False)
         unifi_user = get_setting("UNIFI_USER", required=False)
         unifi_pass = get_setting("UNIFI_PASS", required=False)
-        
         if not all([unifi_host, unifi_user, unifi_pass]):
-            logger.warning("%s", "⚠️ UniFi settings not configured, skipping firewall control")
+            logger.warning("UniFi settings not configured, skipping firewall control")
             return True
-            
-        base_url = f"https://{unifi_host}"
-        session = requests.Session()
-        session.verify = get_unifi_verify_ssl()
-        own_session = True
-        logger.info("%s", f"🔹 Connecting to UniFi Controller ({unifi_host})...")
 
     try:
-        if own_session:
-            resp = login_unifi_with_retry(session, base_url, unifi_user, unifi_pass)
-            
-            if not resp or resp.status_code != 200:
-                if resp:
-                    logger.error("%s", f"❌ UniFi Login Failed: HTTP {resp.status_code}")
+        with unifi_session_context(session=session, base_url=base_url) as (sess, url):
+            if not sess:
                 return False
-                
-            csrf_token = resp.headers.get("x-csrf-token")
-            if csrf_token:
-                session.headers.update({"X-CSRF-Token": csrf_token})
 
-    except Exception as e:
-        logger.error("%s", f"❌ UniFi Connection Error: {e}")
-        return False
+            pf_url = f"{url}/proxy/network/api/s/default/rest/portforward"
+            resp = unifi_request(sess, "GET", pf_url)
+            if not resp or resp.status_code != 200:
+                return False
+            rules = resp.json().get("data", [])
 
-    pf_url = f"{base_url}/proxy/network/api/s/default/rest/portforward"
-    
-    try:
-        resp = unifi_request(session, "GET", pf_url)
-        if not resp or resp.status_code != 200:
-            return False
-        rules = resp.json().get("data", [])
-    except Exception as e:
-        logger.error("%s", f"❌ Error fetching rules: {e}")
-        return False
+            target_rule = next((r for r in rules if r.get("name") == unifi_rule_name), None)
+            if not target_rule:
+                logger.error("Error: UniFi Rule '%s' not found!", unifi_rule_name)
+                return False
 
-    target_rule = next((r for r in rules if r.get("name") == unifi_rule_name), None)
+            changes = []
+            if target_rule["enabled"] != enable_rule:
+                changes.append(f"enabled={'ENABLED' if enable_rule else 'DISABLED'}")
+            target_rule["enabled"] = enable_rule
 
-    if not target_rule:
-        logger.error("%s", f"❌ Error: UniFi Rule '{unifi_rule_name}' not found!")
-        return False
+            if forward_port is not None and enable_rule:
+                old_port = target_rule.get("dst_port", "unknown")
+                if str(old_port) != str(forward_port):
+                    target_rule["dst_port"] = str(forward_port)
+                    changes.append(f"port={forward_port}")
+                    logger.info("Updating WAN port: %s -> %s", old_port, forward_port)
 
-    # Track what changed
-    changes = []
-    if target_rule["enabled"] != enable_rule:
-        changes.append(f"enabled={'ENABLED' if enable_rule else 'DISABLED'}")
-    
-    # Update the rule
-    target_rule["enabled"] = enable_rule
-    
-    # Update the WAN port if provided
-    if forward_port is not None and enable_rule:
-        old_port = target_rule.get("dst_port", "unknown")
-        if str(old_port) != str(forward_port):
-            target_rule["dst_port"] = str(forward_port)
-            changes.append(f"port={forward_port}")
-            logger.info("%s", f"   Updating WAN port: {old_port} → {forward_port}")
-    
-    if not changes:
-        logger.info("%s", "   UniFi rule is already configured correctly.")
-        return True
+            if not changes:
+                logger.info("UniFi rule is already configured correctly.")
+                return True
 
-    try:
-        rule_id = target_rule["_id"]
-        resp = unifi_request(session, "PUT", f"{pf_url}/{rule_id}", json=target_rule)
-        
-        if resp and resp.status_code == 200:
-            logger.info("%s", f"✅ UniFi Rule '{unifi_rule_name}' updated: {', '.join(changes)}.")
-            return True
-        else:
+            rule_id = target_rule["_id"]
+            resp = unifi_request(sess, "PUT", f"{pf_url}/{rule_id}", json=target_rule)
+            if resp and resp.status_code == 200:
+                logger.info("UniFi Rule '%s' updated: %s.", unifi_rule_name, ", ".join(changes))
+                return True
             msg = resp.text if resp else "No response"
-            logger.error("%s", f"❌ Failed to update rule: {msg}")
+            logger.error("Failed to update rule: %s", msg)
             return False
     except Exception as e:
-        logger.error("%s", f"❌ Error updating rule: {e}")
+        logger.error("Error updating UniFi rule: %s", e)
         return False
-    finally:
-        if own_session:
-            logout_unifi(session, base_url)
 
 _last_backup_time = 0
 
 def backup_database():
-    """Create a backup of the SQLite database using SQLite's backup API."""
+    """Create an atomic 0600 backup of the SQLite database using SQLite's backup API."""
     import sqlite3
+    tmp_path = os.path.join(DATA_DIR, f"config.db.bak.{uuid.uuid4().hex[:8]}.tmp")
+    backup_path = os.path.join(DATA_DIR, "config.db.bak")
+    bck = None
     try:
-        backup_path = os.path.join(DATA_DIR, "config.db.bak")
+        # Pre-create temp file with 0600 permissions before writing any DB bytes
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
         with db.get_db() as conn:
-            # We connect to backup file and backup the connection
-            bck = sqlite3.connect(backup_path)
+            bck = sqlite3.connect(tmp_path)
             with bck:
                 conn.backup(bck)
-            bck.close()
+        bck.close()
+        bck = None
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, backup_path)
         logger.info("Database backup created successfully at %s", backup_path)
-        # Ensure backup file is owned and permissioned correctly (read/write only by owner)
-        if os.path.exists(backup_path):
-            os.chmod(backup_path, 0o600)
-            try:
-                # Appuser should own it since app runs as appuser
-                uid = int(os.environ.get('PUID', 1000))
-                gid = int(os.environ.get('PGID', 1000))
-                os.chown(backup_path, uid, gid)
-            except Exception:
-                pass
         return True
     except Exception as e:
         logger.error("Failed to create database backup: %s", e)
         return False
+    finally:
+        if bck is not None:
+            try:
+                bck.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 def check_service_health(target_url, timeout=None):
-    """Check if service target is reachable."""
+    """Check if service target is reachable without downloading response bodies or following redirects."""
     if not target_url:
         return False
     try:
         if timeout is None:
             timeout = int(get_setting("HEALTH_CHECK_TIMEOUT", required=False) or 1)
-            
-        requests.get(target_url, timeout=timeout, verify=False)  # nosec B501
-        return True
+        with requests.get(target_url, timeout=timeout, verify=False, allow_redirects=False, stream=True) as resp:  # nosec B501
+            return resp.status_code < 500
     except (requests.RequestException, ValueError):
         return False
 
@@ -1294,16 +1201,16 @@ def send_discord_notification(message, title=None, color=None, webhook_url=None,
     """Send a notification to Discord via Webhook."""
     # Check notification settings
     if msg_type == 'health' and db.get_setting('NOTIFY_EVENTS_HEALTH', '1') == '0':
-        return
+        return False
     if msg_type == 'system' and db.get_setting('NOTIFY_EVENTS_SYSTEM', '1') == '0':
-        return
-    
+        return False
+
     if not webhook_url:
         webhook_url = get_setting("DISCORD_WEBHOOK_URL", required=False)
-        
+
     safe_url = _sanitize_discord_webhook_url(webhook_url)
     if not safe_url:
-        return
+        return False
 
     embed = {
         "description": message,
@@ -1313,39 +1220,46 @@ def send_discord_notification(message, title=None, color=None, webhook_url=None,
             "text": f"RouteGhost v{get_version()}"
         },
     }
-    
+
     if title:
         embed["title"] = title
 
     payload = {
         "embeds": [embed]
     }
-    
+
     try:
-        requests.post(safe_url, json=payload, timeout=5)
+        resp = requests.post(safe_url, json=payload, timeout=5)
+        return 200 <= resp.status_code < 300
     except Exception as e:
-        logger.warning("%s", f"⚠️ Failed to send Discord notification: {e}")
+        logger.warning("Failed to send Discord notification: %s", e)
+        return False
 
 def perform_health_check():
-    """Perform a single health check iteration."""
+    """Perform a single health check iteration concurrently across enabled services."""
     try:
         timeout = int(get_setting("HEALTH_CHECK_TIMEOUT", required=False) or 1)
     except (ValueError, TypeError):
         timeout = 1
-        
-    try:
-        # Probe services OUTSIDE _cache_lock so slow network I/O never blocks requests
-        services = db.get_all_services()
-        probe_results = {}
-        enabled_services = {}
-        disabled_ids = []
 
-        for service in services:
-            if service['enabled']:
-                enabled_services[service['id']] = service
-                probe_results[service['id']] = check_service_health(service['target_url'], timeout=timeout)
-            else:
-                disabled_ids.append(service['id'])
+    try:
+        services = db.get_all_services()
+        enabled_services = {s['id']: s for s in services if s['enabled']}
+        disabled_ids = [s['id'] for s in services if not s['enabled']]
+        probe_results = {}
+
+        if enabled_services:
+            max_workers = min(8, len(enabled_services))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    sid: pool.submit(check_service_health, svc['target_url'], timeout)
+                    for sid, svc in enabled_services.items()
+                }
+                for sid, fut in futures.items():
+                    try:
+                        probe_results[sid] = bool(fut.result())
+                    except Exception:
+                        probe_results[sid] = False
 
         notifications = []
         with _cache_lock:
@@ -1357,7 +1271,6 @@ def perform_health_check():
             for sid in disabled_ids:
                 HEALTH_STATUS_CACHE.pop(sid, None)
 
-        # Dispatch external notifications outside _cache_lock
         for service, is_healthy in notifications:
             if is_healthy:
                 send_discord_notification(
@@ -1382,20 +1295,19 @@ def perform_health_check():
 
 def health_check_loop():
     """Background loop to check service health periodically."""
-    logger.info("%s", "🔹 Starting background health check service...")
+    logger.info("Starting background health check service...")
     global _last_backup_time
     while not _shutdown_event.is_set():
         try:
             interval = int(get_setting("HEALTH_CHECK_INTERVAL", required=False) or 60)
         except (ValueError, TypeError):
             interval = 60
-            
+
         if interval < 10:
             interval = 10
-        
+
         perform_health_check()
 
-        # Proactively warm UniFi status and public IP caches in background
         try:
             check_unifi_rule()
         except Exception:
@@ -1404,13 +1316,13 @@ def health_check_loop():
             get_public_ip()
         except Exception:
             pass
-        
-        # Daily database backup
+
+        # Daily database backup (only advance timestamp if backup succeeds)
         now = time.time()
         if now - _last_backup_time >= 86400:
-            backup_database()
-            _last_backup_time = now
-            
+            if backup_database():
+                _last_backup_time = now
+
         _shutdown_event.wait(timeout=interval)
 
 def start_health_check_thread():
@@ -1419,14 +1331,13 @@ def start_health_check_thread():
 
 def port_rotation_loop():
     """Background loop to rotate firewall port periodically."""
-    logger.info("%s", "🔹 Starting background port rotation service...")
+    logger.info("Starting background port rotation service...")
     while not _shutdown_event.is_set():
         try:
             interval_mins = int(get_setting("PORT_ROTATION_INTERVAL", required=False) or 0)
             if interval_mins > 0:
-                # Check if we have active services before rotating
                 services = db.get_all_services()
-                if any(s['enabled'] for s in services):
+                if any(s['enabled'] and routing.get_routing_mode(s) == 'unifi' for s in services):
                     rotate_firewall_port()
                 _shutdown_event.wait(timeout=interval_mins * 60)
             else:
@@ -1531,16 +1442,29 @@ def get_service_status(service_id):
             "service": service
         }
 
-def turn_off_service(service_id, actor=None, quiet=False, skip_unifi=False):
-    """Turn off a specific service. Uses _service_ops_lock to serialize concurrent operations."""
-    service = db.get_service(service_id)
-    if not service:
-        return {"error": "Service not found"}
-    
-    with _service_ops_lock:
-        return _turn_off_service_inner(service, actor=actor, quiet=quiet, skip_unifi=skip_unifi)
+def _build_service_regex(service, domain_root):
+    """Build UI regex matching the service's random or static subdomain."""
+    escaped_prefix = re.escape(service['subdomain_prefix'])
+    escaped_domain = domain_root.replace('.', '\\.') if domain_root else ''
+    if service.get('random_suffix', 1):
+        return f"^https:\\/\\/{escaped_prefix}-[a-z0-9]{{8}}\\.{escaped_domain}.*$"
+    return f"^https:\\/\\/{escaped_prefix}\\.{escaped_domain}.*$"
 
-def _turn_off_service_inner(service, actor=None, quiet=False, skip_unifi=False):
+def turn_off_service(service_id, actor=None, quiet=False, skip_unifi=False, skip_transport=False):
+    """Turn off a specific service. Acquires _service_ops_lock before reading DB state."""
+    with _service_ops_lock:
+        service = db.get_service(service_id)
+        if not service:
+            return {"error": "Service not found"}
+        return _turn_off_service_inner(
+            service,
+            actor=actor,
+            quiet=quiet,
+            skip_unifi=skip_unifi or skip_transport,
+            skip_transport=skip_transport,
+        )
+
+def _turn_off_service_inner(service, actor=None, quiet=False, skip_unifi=False, skip_transport=False):
     service_id = service['id']
     if not actor:
         if has_request_context() and hasattr(g, 'actor'):
@@ -1549,11 +1473,11 @@ def _turn_off_service_inner(service, actor=None, quiet=False, skip_unifi=False):
             actor = "Background Task"
 
     if not service.get('enabled'):
-        logger.info("%s", f"ℹ️ ({actor}) {service['name']} is already offline. Ignoring request.")
+        logger.info("(%s) %s is already offline. Ignoring request.", actor, service['name'])
         return {"message": f"{service['name']} is already offline"}
 
     if not quiet:
-        logger.info("%s", f"\n🛑 === ({actor}) SHUTTING DOWN {service['name']} ===")
+        logger.info("(%s) SHUTTING DOWN %s", actor, service['name'])
     r = get_redis()
     if not r:
         return {"error": "Redis connection failed"}
@@ -1561,98 +1485,79 @@ def _turn_off_service_inner(service, actor=None, quiet=False, skip_unifi=False):
     router_name = service['router_name']
     service_name = service['service_name']
     subdomain_prefix = service['subdomain_prefix']
-    
-    logger.info("%s", "🔹 Removing Traefik Router...")
+
+    logger.info("Removing Traefik Router...")
     r.delete(f"traefik/http/routers/{router_name}/rule")
     r.delete(f"traefik/http/routers/{router_name}/service")
     r.delete(f"traefik/http/routers/{router_name}/entryPoints/0")
     r.delete(f"traefik/http/routers/{router_name}/tls/certResolver")
     r.delete(f"traefik/http/services/{service_name}/loadbalancer/servers/0/url")
 
-    # Determine Routing Mode
     routing_mode = routing.get_routing_mode(service)
-    unifi_session = None
-    unifi_base_url = None
+    all_services = db.get_all_services()
 
     if routing_mode == 'unifi' and not skip_unifi:
-        # Prepare UniFi Session for multiple operations
-        unifi_host = get_setting("UNIFI_HOST", required=False)
-        unifi_user = get_setting("UNIFI_USER", required=False)
-        unifi_pass = get_setting("UNIFI_PASS", required=False)
-        
-        if all([unifi_host, unifi_user, unifi_pass]):
-            unifi_base_url = f"https://{unifi_host}"
-            unifi_session = requests.Session()
-            unifi_session.verify = get_unifi_verify_ssl()
-            logger.info("%s", f"🔹 Connecting to UniFi Controller ({unifi_host})...")
-            resp = login_unifi_with_retry(unifi_session, unifi_base_url, unifi_user, unifi_pass)
-            if resp and resp.status_code == 200:
-                csrf_token = resp.headers.get("x-csrf-token")
-                if csrf_token:
-                    unifi_session.headers.update({"X-CSRF-Token": csrf_token})
+        other_active_unifi = [
+            s for s in all_services
+            if s['enabled'] and s['id'] != service_id and routing.get_routing_mode(s) == 'unifi'
+        ]
+        with unifi_session_context() as (unifi_session, unifi_base_url):
+            if not other_active_unifi:
+                logger.info("No other UniFi services active. Closing firewall...")
+                toggle_unifi(False, session=unifi_session, base_url=unifi_base_url)
+            else:
+                logger.info("Other UniFi services are still active (%d). Firewall will remain OPEN.", len(other_active_unifi))
 
-        remaining_count = count_active_routers()
-        logger.info("%s", f"   Active routers remaining: {remaining_count}")
-
-        if remaining_count == 0:
-            logger.info("%s", "   No other services active. Closing firewall...")
-            toggle_unifi(False, session=unifi_session, base_url=unifi_base_url)
-        else:
-            logger.warning("%s", "   ⚠️ Other services are still active. Firewall will remain OPEN.")
-
-    elif routing_mode == 'vps':
-        # Check active VPS services (excluding this one) before tearing down shared port 443 / WireGuard
-        all_services = db.get_all_services()
+    elif routing_mode == 'vps' and not skip_transport:
         other_active_vps = [
             s for s in all_services
             if s['enabled'] and s['id'] != service_id and routing.get_routing_mode(s) == 'vps'
         ]
         if not other_active_vps:
-            logger.info("%s", "🔹 Cleaning up VPS forwarding...")
+            logger.info("Cleaning up VPS forwarding...")
             try:
                 routing.VPSManager.cleanup_port_forward(443)
             except Exception as e:
-                logger.warning("%s", f"   ⚠️ Failed to cleanup VPS: {e}")
-            logger.info("%s", "🔹 Stopping WireGuard...")
+                logger.warning("Failed to cleanup VPS: %s", e)
+            logger.info("Stopping WireGuard...")
             routing.WireGuardManager.down()
         else:
-            logger.warning("%s", "   ⚠️ Other VPS services are still active. Keeping VPS forwarding and WireGuard up.")
+            logger.info("Other VPS services are still active. Keeping VPS forwarding and WireGuard up.")
 
-    logger.info("%s", "🔹 Cleaning up DNS records...")
+    logger.info("Cleaning up DNS records...")
     if service.get('random_suffix', 1):
-        # Random mode: Clean up any records matching prefix- pattern
-        records = cf_request("GET", f"dns_records?type=A&name_contains={subdomain_prefix}-")
+        records = cf_request("GET", "dns_records", params={"type": "A", "name_contains": f"{subdomain_prefix}-"})
         if records:
             count = 0
             for record in records.get('result', []):
                 if should_delete_dns_record(record['name'], subdomain_prefix):
-                    logger.info("%s", f"   Deleting: {record['name']}")
+                    logger.info("Deleting DNS record: %s", record['name'])
                     cf_request("DELETE", f"dns_records/{record['id']}")
                     count += 1
             if count == 0:
-                logger.info("%s", "   No DNS records found to clean.")
+                logger.info("No DNS records found to clean.")
     else:
-        # Static mode: Clean up the specific static record
         domain_root = get_setting("DOMAIN_ROOT")
         if domain_root:
             full_hostname = f"{subdomain_prefix}.{domain_root}"
-            records = cf_request("GET", f"dns_records?type=A&name={full_hostname}")
+            records = cf_request("GET", "dns_records", params={"type": "A", "name": full_hostname})
             if records and records.get('result'):
                 for record in records['result']:
-                    logger.info("%s", f"   Deleting: {record['name']}")
+                    logger.info("Deleting DNS record: %s", record['name'])
                     cf_request("DELETE", f"dns_records/{record['id']}")
             else:
-                logger.info("%s", "   No DNS records found to clean.")
+                logger.info("No DNS records found to clean.")
 
     if routing_mode == 'unifi':
-        logger.info("%s", "🔹 Cleaning up Origin Rule...")
+        logger.info("Cleaning up Origin Rule...")
         origin_rule_name = get_setting("ORIGIN_RULE_NAME", required=False) or "Service Rotation"
-        
-        # Get all currently enabled services to build the list of hostnames
-        all_services = db.get_all_services()
-        # Exclude the service being turned off
-        active_hostnames = [s['current_hostname'] for s in all_services if s['enabled'] and s['current_hostname'] and s['id'] != service_id]
-        
+        # Only include active UniFi (Cloudflare-proxied) services in the Origin Rule
+        active_hostnames = [
+            s['current_hostname']
+            for s in all_services
+            if s['enabled'] and s['current_hostname'] and s['id'] != service_id and routing.get_routing_mode(s) == 'unifi'
+        ]
+
         ruleset_data = cf_request("GET", "rulesets/phases/http_request_origin/entrypoint")
         if ruleset_data:
             rules = ruleset_data.get('result', {}).get('rules', [])
@@ -1661,138 +1566,109 @@ def _turn_off_service_inner(service, actor=None, quiet=False, skip_unifi=False):
 
             if target_rule:
                 if active_hostnames:
-                    # Update the rule with the remaining hostnames
                     host_list = " ".join(f'"{h}"' for h in active_hostnames)
-                    new_expression = f"http.host in {{{host_list}}}"
-                    
                     update_data = {
-                        "expression": new_expression,
+                        "expression": f"http.host in {{{host_list}}}",
                         "description": origin_rule_name,
                         "action": target_rule['action'],
                         "action_parameters": target_rule['action_parameters'],
-                        "enabled": True
+                        "enabled": True,
                     }
                     cf_request("PATCH", f"rulesets/{ruleset_id}/rules/{target_rule['id']}", update_data)
-                    logger.info("%s", f"   Updated Origin Rule with remaining hosts: {origin_rule_name}")
+                    logger.info("Updated Origin Rule with remaining hosts: %s", origin_rule_name)
                 else:
-                    # No active services left, delete the rule
                     cf_request("DELETE", f"rulesets/{ruleset_id}/rules/{target_rule['id']}")
-                    logger.info("%s", f"   Deleted Origin Rule as no services are active: {origin_rule_name}")
+                    logger.info("Deleted Origin Rule as no UniFi services are active: %s", origin_rule_name)
             else:
-                logger.info("%s", "   No Origin Rule found to clean up.")
+                logger.info("No Origin Rule found to clean up.")
 
     # Update database - clear hostname and port
     db.update_service_status(service_id, False, None, None)
-    # Update MQTT
-    mqtt_manager.publish_state(service_id, False, healthy=HEALTH_STATUS_CACHE.get(service_id, True))
-    
-    # Sync UniFi Groups (remove this service's IP/Port if not used by others)
+    with _cache_lock:
+        is_healthy = HEALTH_STATUS_CACHE.get(service_id, True)
+    mqtt_manager.publish_state(service_id, False, healthy=is_healthy)
+
+    # Sync UniFi Groups (remove this service's IP/Port if not used by other UniFi services)
     if routing_mode == 'unifi' and not skip_unifi:
-        sync_unifi_groups(session=unifi_session, base_url=unifi_base_url)
-        if unifi_session:
-            logout_unifi(unifi_session, unifi_base_url)
-    
-    logger.info("%s", f"✅ {service['name']} ACCESS DISABLED.\n")
+        sync_unifi_groups()
+
+    logger.info("%s ACCESS DISABLED.", service['name'])
     return {"message": f"{service['name']} disabled successfully"}
 
 def rotate_firewall_port(actor=None):
-    """
-    Rotates the external firewall port for all active services without restarting them.
-    Updates UniFi Port Forward and Cloudflare Origin Rule.
-    Uses _service_ops_lock to serialize concurrent operations.
-    """
+    """Rotates the external firewall port for all active UniFi services."""
     with _service_ops_lock:
         return _rotate_firewall_port_inner(actor=actor)
 
 def _rotate_firewall_port_inner(actor=None):
-    logger.info("%s", f"\n🔄 === ({actor if actor else 'System'}) ROTATING FIREWALL PORT ===")
-    
-    # 1. Check for active services
+    logger.info("(%s) ROTATING FIREWALL PORT", actor if actor else 'System')
+
     services = db.get_all_services()
-    active_services = [s for s in services if s['enabled']]
-    
-    if not active_services:
-        logger.info("%s", "   No active services. Skipping rotation.")
+    active_unifi_services = [
+        s for s in services
+        if s['enabled'] and routing.get_routing_mode(s) == 'unifi'
+    ]
+
+    if not active_unifi_services:
+        logger.info("No active UniFi services. Skipping rotation.")
         return {"error": "No active services"}
 
-    # 2. Generate new port
     new_port = generate_random_port()
-    logger.info("%s", f"   New Port: {new_port}")
+    logger.info("New Port: %s", new_port)
 
-    # 3. Update UniFi Firewall
-    unifi_session = None
-    unifi_base_url = None
-    unifi_host = get_setting("UNIFI_HOST", required=False)
-    unifi_user = get_setting("UNIFI_USER", required=False)
-    unifi_pass = get_setting("UNIFI_PASS", required=False)
-    
-    if all([unifi_host, unifi_user, unifi_pass]):
-        unifi_base_url = f"https://{unifi_host}"
-        unifi_session = requests.Session()
-        unifi_session.verify = get_unifi_verify_ssl()
-        resp = login_unifi_with_retry(unifi_session, unifi_base_url, unifi_user, unifi_pass)
-        if resp and resp.status_code == 200:
-            csrf_token = resp.headers.get("x-csrf-token")
-            if csrf_token:
-                unifi_session.headers.update({"X-CSRF-Token": csrf_token})
-    
-    if not toggle_unifi(True, new_port, session=unifi_session, base_url=unifi_base_url):
-        if unifi_session:
-            logout_unifi(unifi_session, unifi_base_url)
-        return {"error": "Failed to update UniFi firewall"}
+    with unifi_session_context() as (unifi_session, unifi_base_url):
+        if not toggle_unifi(True, new_port, session=unifi_session, base_url=unifi_base_url):
+            return {"error": "Failed to update UniFi firewall"}
 
-    # 4. Update Cloudflare Origin Rule
-    origin_rule_name = get_setting("ORIGIN_RULE_NAME", required=False) or "Service Rotation"
-    ruleset_data = cf_request("GET", "rulesets/phases/http_request_origin/entrypoint")
-    
-    if ruleset_data:
-        rules = ruleset_data.get('result', {}).get('rules', [])
-        target_rule = next((r for r in rules if r.get('description') == origin_rule_name), None)
-        ruleset_id = ruleset_data.get('result', {}).get('id')
+        origin_rule_name = get_setting("ORIGIN_RULE_NAME", required=False) or "Service Rotation"
+        ruleset_data = cf_request("GET", "rulesets/phases/http_request_origin/entrypoint")
+        if ruleset_data:
+            rules = ruleset_data.get('result', {}).get('rules', [])
+            target_rule = next((r for r in rules if r.get('description') == origin_rule_name), None)
+            ruleset_id = ruleset_data.get('result', {}).get('id')
 
-        if target_rule:
-            # Keep existing expression, just update the port
-            update_data = {
-                "expression": target_rule['expression'],
-                "description": origin_rule_name,
-                "action": target_rule['action'],
-                "action_parameters": target_rule['action_parameters'],
-                "enabled": True
-            }
-            
-            # Update port in action parameters
-            if 'origin' not in update_data['action_parameters']:
-                update_data['action_parameters']['origin'] = {}
-            update_data['action_parameters']['origin']['port'] = new_port
+            if target_rule:
+                update_data = {
+                    "expression": target_rule['expression'],
+                    "description": origin_rule_name,
+                    "action": target_rule['action'],
+                    "action_parameters": target_rule['action_parameters'],
+                    "enabled": True,
+                }
+                if 'origin' not in update_data['action_parameters']:
+                    update_data['action_parameters']['origin'] = {}
+                update_data['action_parameters']['origin']['port'] = new_port
 
-            cf_request("PATCH", f"rulesets/{ruleset_id}/rules/{target_rule['id']}", update_data)
-            logger.info("%s", f"   Updated Origin Rule port to {new_port}")
-        else:
-            logger.warning("%s", "   ⚠️ Origin Rule not found, skipping Cloudflare update")
-    
-    # 5. Update Database
-    for service in active_services:
-        db.update_service_status(service['id'], True, service['current_hostname'], new_port)
+                cf_request("PATCH", f"rulesets/{ruleset_id}/rules/{target_rule['id']}", update_data)
+                logger.info("Updated Origin Rule port to %s", new_port)
+            else:
+                logger.warning("Origin Rule not found, skipping Cloudflare update")
 
-    # 6. Sync UniFi Groups (to ensure IP/Port groups are consistent, though port group might not change if it tracks internal ports)
-    sync_unifi_groups(session=unifi_session, base_url=unifi_base_url)
+        for service in active_unifi_services:
+            db.update_service_status(service['id'], True, service['current_hostname'], new_port)
 
-    if unifi_session:
-        logout_unifi(unifi_session, unifi_base_url)
-        
-    logger.info("%s", "✅ Firewall port rotated successfully.")
+        sync_unifi_groups(session=unifi_session, base_url=unifi_base_url)
+
+    logger.info("Firewall port rotated successfully.")
     return {"success": True, "port": new_port}
 
-def turn_on_service(service_id, force=False, actor=None, preferred_port=None, quiet=False, skip_unifi=False):
-    """Turn on a specific service. Uses _service_ops_lock to serialize concurrent operations."""
-    service = db.get_service(service_id)
-    if not service:
-        return {"error": "Service not found"}
-    
+def turn_on_service(service_id, force=False, actor=None, preferred_port=None, quiet=False, skip_unifi=False, skip_transport=False):
+    """Turn on a specific service. Acquires _service_ops_lock before reading DB state."""
     with _service_ops_lock:
-        return _turn_on_service_inner(service, force=force, actor=actor, preferred_port=preferred_port, quiet=quiet, skip_unifi=skip_unifi)
+        service = db.get_service(service_id)
+        if not service:
+            return {"error": "Service not found"}
+        return _turn_on_service_inner(
+            service,
+            force=force,
+            actor=actor,
+            preferred_port=preferred_port,
+            quiet=quiet,
+            skip_unifi=skip_unifi or skip_transport,
+            skip_transport=skip_transport,
+        )
 
-def _turn_on_service_inner(service, force=False, actor=None, preferred_port=None, quiet=False, skip_unifi=False):
+def _turn_on_service_inner(service, force=False, actor=None, preferred_port=None, quiet=False, skip_unifi=False, skip_transport=False):
     service_id = service['id']
     if not actor:
         if has_request_context() and hasattr(g, 'actor'):
@@ -1801,68 +1677,54 @@ def _turn_on_service_inner(service, force=False, actor=None, preferred_port=None
             actor = "Background Task"
 
     if service.get('enabled') and not force:
-        logger.info("%s", f"ℹ️ ({actor}) {service['name']} is already online. Ignoring request.")
-        
+        logger.info("(%s) %s is already online. Ignoring request.", actor, service['name'])
         response = {
             "message": f"{service['name']} is already online",
             "url": f"https://{service.get('current_hostname')}",
-            "port": service.get('current_port')
+            "port": service.get('current_port'),
         }
-
         if service.get('show_regex', 1):
             domain_root = get_setting("DOMAIN_ROOT")
-            regex_pattern = f"^https:\\/\\/{service['subdomain_prefix']}-[a-z0-9]{{8}}\\."
-            if domain_root:
-                regex_pattern += domain_root.replace('.', '\\.')
-            regex_pattern += ".*$"
-            response["regex"] = regex_pattern
-        
+            response["regex"] = _build_service_regex(service, domain_root)
         return response
-    
+
     if not quiet:
-        logger.info("%s", f"\n🚀 === ({actor}) ENABLING {service['name']} ===")
-    
-    # Determine Routing Mode
+        logger.info("(%s) ENABLING %s", actor, service['name'])
+
     routing_mode = routing.get_routing_mode(service)
-    logger.info("%s", f"🔹 Routing Mode: {routing_mode.upper()}")
-    
-    # Check if any other service is already enabled and get its port
-    # All active services share the same firewall port
+    logger.info("Routing Mode: %s", routing_mode.upper())
+
+    # Only reuse ports across services sharing the same routing mode
     all_services = db.get_all_services()
     active_service_ports = set()
     active_service_with_port = None
-    
+
     for other_service in all_services:
-        if other_service['id'] != service_id and other_service['enabled']:
+        if (
+            other_service['id'] != service_id
+            and other_service['enabled']
+            and routing.get_routing_mode(other_service) == routing_mode
+        ):
             port = other_service.get('current_port')
             if port:
                 active_service_ports.add(port)
                 if active_service_with_port is None:
                     active_service_with_port = other_service
-    
-    # Validate that all active services are using the same port
+
     if len(active_service_ports) > 1:
-        logger.warning("%s", f"⚠️ Warning: Multiple different ports detected across active services: {active_service_ports}")
-        logger.info("%s", f"   This may indicate a configuration issue. Using port from {active_service_with_port['name']}")
-    
-    # Port Selection logic:
-    # 1. Use preferred_port if provided (e.g. from rotation)
-    # 2. Re-use existing port from another active service
-    # 3. Generate new random port
+        logger.warning("Multiple different ports detected across active %s services: %s", routing_mode, active_service_ports)
+
     if preferred_port:
         active_service_port = preferred_port
-        logger.info("%s", f"   Using preferred port: {active_service_port}")
     elif active_service_with_port:
         active_service_port = active_service_with_port['current_port']
-        logger.info("%s", f"   Reusing existing port from {active_service_with_port['name']}: {active_service_port}")
     else:
         active_service_port = generate_random_port()
-        logger.info("%s", f"   Generated new random port: {active_service_port}")
-        
-    random_port = active_service_port  # Use the shared port
+
+    random_port = active_service_port
 
     # Validate core prerequisites BEFORE mutating external firewall/VPS state
-    domain_root = get_setting("DOMAIN_ROOT")
+    domain_root = (get_setting("DOMAIN_ROOT") or "").strip()
     if not domain_root:
         return {"error": "DOMAIN_ROOT not configured"}
 
@@ -1870,269 +1732,227 @@ def _turn_on_service_inner(service, force=False, actor=None, preferred_port=None
     if not r:
         return {"error": "Redis connection failed"}
 
-    # === FIREWALL & ROUTING SETUP ===
-    unifi_session = None
-    unifi_base_url = None
-    opened_unifi_firewall = False
-
-    if routing_mode == 'unifi' and not skip_unifi:
-        # Traditional Cloudflare + UniFi
-        unifi_host = get_setting("UNIFI_HOST", required=False)
-        unifi_user = get_setting("UNIFI_USER", required=False)
-        unifi_pass = get_setting("UNIFI_PASS", required=False)
-        
-        if all([unifi_host, unifi_user, unifi_pass]):
-            unifi_base_url = f"https://{unifi_host}"
-            unifi_session = requests.Session()
-            unifi_session.verify = get_unifi_verify_ssl()
-            logger.info("%s", f"🔹 Connecting to UniFi Controller ({unifi_host})...")
-            resp = login_unifi_with_retry(unifi_session, unifi_base_url, unifi_user, unifi_pass)
-            if resp and resp.status_code == 200:
-                csrf_token = resp.headers.get("x-csrf-token")
-                if csrf_token:
-                    unifi_session.headers.update({"X-CSRF-Token": csrf_token})
-        
-        # Only toggle if new port or ensuring open
-        if not active_service_with_port or force:
-            if toggle_unifi(True, active_service_port, session=unifi_session, base_url=unifi_base_url):
-                if not active_service_with_port:
-                    opened_unifi_firewall = True
-            else:
-                logger.warning("%s", "⚠️ Warning: UniFi update failed, but proceeding...")
-    
-    elif routing_mode == 'vps':
-        wg_client_addr = get_setting('WG_CLIENT_ADDRESS')
-        if not wg_client_addr:
-            return {"error": "WG_CLIENT_ADDRESS not configured"}
-
-        # VPS Gateway + WireGuard
-        logger.info("%s", "🔹 Setting up WireGuard Connection...")
-        success, msg = routing.WireGuardManager.up()
-        if not success:
-            return {"error": f"WireGuard failed: {msg}"}
-        logger.info("%s", f"   WireGuard: {msg}")
-
-        logger.info("%s", "🔹 Configuring VPS Port Forwarding...")
-        local_ip = wg_client_addr.split('/')[0]
-        try:
-            # We forward Public 443 -> Local WG IP : Random Port
-            routing.VPSManager.forward_port(443, local_ip, random_port)
-            logger.info("%s", f"   Forwarded VPS:443 -> {local_ip}:{random_port}")
-        except Exception as e:
-            logger.error("VPS configuration failed: %s", e)
-            return {"error": "VPS port forwarding configuration failed."}
-    
-    if service.get('random_suffix', 1):
-        random_part = ''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))
-        new_subdomain = f"{service['subdomain_prefix']}-{random_part}"
-    else:
-        new_subdomain = service['subdomain_prefix']
-        
-    full_hostname = f"{new_subdomain}.{domain_root}"
-    
-    # Determine IP for DNS
     if routing_mode == 'vps':
-        public_ip = get_setting('VPS_HOST') # The VPS IP
-        proxied = False # Grey cloud
+        public_ip = (get_setting('VPS_HOST') or '').strip()
+        if not public_ip:
+            return {"error": "VPS_HOST not configured"}
+        proxied = False
     else:
         public_ip = get_public_ip()
-        proxied = True # Orange cloud
-    
-    logger.info("%s", f"   Service: {service['name']}")
-    logger.info("%s", f"   Target:  {full_hostname}")
-    logger.info("%s", f"   Port:    {random_port}")
-    logger.info("%s", f"   IP:      {public_ip} (Proxied: {proxied})")
+        if not public_ip or public_ip == "Unknown":
+            return {"error": "Could not determine public IP address"}
+        proxied = True
 
-    logger.info("%s", "🔹 Creating/Updating DNS Record...")
-    # Check if record exists first (important for static mode to avoid duplicates/errors)
-    existing_records = cf_request("GET", f"dns_records?type=A&name={full_hostname}")
-    dns_data = {"type": "A", "name": new_subdomain, "content": public_ip, "ttl": 1, "proxied": proxied}
-    
-    if existing_records and existing_records.get('result'):
-        # Update existing record
-        record_id = existing_records['result'][0]['id']
-        logger.info("%s", f"   Updating existing DNS record: {full_hostname}")
-        result = cf_request("PUT", f"dns_records/{record_id}", dns_data)
-    else:
-        # Create new record
-        logger.info("%s", f"   Creating new DNS record: {full_hostname}")
-        result = cf_request("POST", "dns_records", dns_data)
-        
-    if not result:
-        # Roll back newly opened UniFi port so we don't leave firewall dangling open
-        if opened_unifi_firewall:
-            logger.warning("DNS creation failed; rolling back UniFi firewall port.")
+    opened_unifi_firewall = False
+    started_vps_transport = False
+    created_dns_record_id = None
+
+    def _rollback(unifi_sess=None, unifi_url=None):
+        if created_dns_record_id:
             try:
-                toggle_unifi(False, session=unifi_session, base_url=unifi_base_url)
-            finally:
-                if unifi_session:
-                    logout_unifi(unifi_session, unifi_base_url)
-        elif unifi_session:
-            logout_unifi(unifi_session, unifi_base_url)
-        return {"error": "Failed to create DNS record"}
+                cf_request("DELETE", f"dns_records/{created_dns_record_id}")
+            except Exception as e:
+                logger.warning("Failed to rollback DNS record: %s", e)
+        if opened_unifi_firewall:
+            logger.warning("Rolling back newly opened UniFi firewall port.")
+            try:
+                toggle_unifi(False, session=unifi_sess, base_url=unifi_url)
+            except Exception as e:
+                logger.warning("Failed to rollback UniFi firewall: %s", e)
+        if started_vps_transport:
+            logger.warning("Rolling back newly started VPS forwarding / WireGuard.")
+            try:
+                routing.VPSManager.cleanup_port_forward(443)
+            except Exception as e:
+                logger.warning("Failed to rollback VPS forwarding: %s", e)
+            try:
+                routing.WireGuardManager.down()
+            except Exception as e:
+                logger.warning("Failed to rollback WireGuard: %s", e)
 
-    if routing_mode == 'unifi':
-        logger.info("%s", "🔹 Updating Origin Rule...")
-        origin_rule_name = get_setting("ORIGIN_RULE_NAME", required=False) or "Service Rotation"
-        
-        # Get all currently enabled services to build the list of hostnames
-        all_services = db.get_all_services()
-        active_hostnames = [s['current_hostname'] for s in all_services if s['enabled'] and s['current_hostname']]
-        
-        # Add the new hostname to the list
-        if full_hostname not in active_hostnames:
-            active_hostnames.append(full_hostname)
-        
-        # Format for Cloudflare API
-        host_list = " ".join(f'"{h}"' for h in active_hostnames)
-        new_expression = f"http.host in {{{host_list}}}"
-        
-        ruleset_data = cf_request("GET", "rulesets/phases/http_request_origin/entrypoint")
-        
-        if ruleset_data:
-            rules = ruleset_data.get('result', {}).get('rules', [])
-            target_rule = next((r for r in rules if r.get('description') == origin_rule_name), None)
-            ruleset_id = ruleset_data.get('result', {}).get('id')
+    # === FIREWALL & ROUTING SETUP ===
+    unifi_ctx = unifi_session_context() if (routing_mode == 'unifi' and not skip_unifi) else None
+    unifi_session = None
+    unifi_base_url = None
 
-            if target_rule:
-                # Update existing rule
-                update_data = {
-                    "expression": new_expression,
-                    "description": origin_rule_name,
-                    "action": target_rule['action'],
-                    "action_parameters": target_rule['action_parameters'],
-                    "enabled": True
-                }
-                # Also update the port in the action parameters
-                if 'origin' not in update_data['action_parameters']:
-                    update_data['action_parameters']['origin'] = {}
-                update_data['action_parameters']['origin']['port'] = random_port
-
-                cf_request("PATCH", f"rulesets/{ruleset_id}/rules/{target_rule['id']}", update_data)
-                logger.info("%s", f"   Updated existing Origin Rule: {origin_rule_name}")
-            else:
-                # Create a new rule
-                new_rule_data = {
-                    "expression": new_expression,
-                    "description": origin_rule_name,
-                    "action": "route",
-                    "action_parameters": {
-                        "origin": {
-                            "port": random_port
-                        }
-                    },
-                    "enabled": True
-                }
-                
-                rules_data = {
-                    "rules": rules + [new_rule_data]
-                }
-                
-                result = cf_request("PUT", f"rulesets/{ruleset_id}", rules_data)
-                if result:
-                    logger.info("%s", f"   Created new Origin Rule: {origin_rule_name}")
+    try:
+        if unifi_ctx is not None:
+            unifi_session, unifi_base_url = unifi_ctx.__enter__()
+            if not active_service_with_port or force:
+                if toggle_unifi(True, active_service_port, session=unifi_session, base_url=unifi_base_url):
+                    if not active_service_with_port:
+                        opened_unifi_firewall = True
                 else:
-                    logger.warning("%s", "   ⚠️ Warning: Failed to create Origin Rule")
+                    return {"error": "Failed to enable UniFi firewall rule"}
 
+        elif routing_mode == 'vps' and not skip_transport:
+            wg_client_addr = get_setting('WG_CLIENT_ADDRESS')
+            if not wg_client_addr:
+                return {"error": "WG_CLIENT_ADDRESS not configured"}
 
-    # Only clean up old random records if we are in random mode
-    if service.get('random_suffix', 1):
-        logger.info("%s", "🔹 Cleaning old DNS for this service...")
-        records = cf_request("GET", f"dns_records?type=A&name_contains={service['subdomain_prefix']}-")
-        if records:
-            for record in records.get('result', []):
-                if should_delete_dns_record(record['name'], service['subdomain_prefix'], full_hostname):
-                    logger.info("%s", f"   Deleting old DNS record: {record['name']}")
-                    cf_request("DELETE", f"dns_records/{record['id']}")
+            logger.info("Setting up WireGuard Connection...")
+            success, msg = routing.WireGuardManager.up()
+            if not success:
+                logger.error("WireGuard setup failed: %s", msg)
+                return {"error": "WireGuard tunnel setup failed. Check server logs for details."}
+            started_vps_transport = not bool(active_service_with_port)
 
-    logger.info("%s", "🔹 Updating Traefik...")
-    r = get_redis()
-    if not r:
-        return {"error": "Redis connection failed"}
-    
-    router_name = service['router_name']
-    service_name = service['service_name']
-    target_url = service['target_url']
-    
-    r.set(f"traefik/http/routers/{router_name}/rule", f"Host(`{full_hostname}`)")
-    r.set(f"traefik/http/routers/{router_name}/service", service_name)
-    r.set(f"traefik/http/routers/{router_name}/entryPoints/0", "https")
-    r.set(f"traefik/http/routers/{router_name}/tls/certResolver", "main")
-    r.set(f"traefik/http/services/{service_name}/loadbalancer/servers/0/url", target_url)
+            logger.info("Configuring VPS Port Forwarding...")
+            local_ip = wg_client_addr.split('/')[0]
+            try:
+                routing.VPSManager.forward_port(443, local_ip, random_port)
+            except Exception as e:
+                logger.error("VPS configuration failed: %s", e)
+                _rollback()
+                return {"error": "VPS port forwarding configuration failed."}
 
-    # Update database with hostname and port
-    db.update_service_status(service_id, True, full_hostname, random_port)
-    # Update MQTT
-    mqtt_manager.publish_state(service_id, True, healthy=HEALTH_STATUS_CACHE.get(service_id, True))
-
-    # Sync UniFi Groups (add this service's IP/Port)
-    if routing_mode == 'unifi' and not skip_unifi:
-        sync_unifi_groups(session=unifi_session, base_url=unifi_base_url)
-
-        # Check if port is open (brief delay to allow firewall rule to propagate)
-        logger.info("%s", "🔹 Verifying port accessibility...")
-        time.sleep(1)  # Brief 1-second delay to allow firewall rule to propagate
-        port_check = check_port_open(random_port, session=unifi_session, base_url=unifi_base_url)
-        
-        if unifi_session:
-            logout_unifi(unifi_session, unifi_base_url)
-        
-        port_open = port_check.get("open")
-        if port_open is True:
-            logger.info("%s", f"✅ Port {random_port} verified as accessible")
-            port_status = "verified"
-        elif port_open is None:
-            error_msg = port_check.get("error", "Unknown error")
-            logger.warning("%s", f"⚠️ Port status unknown: {error_msg}")
-            port_status = "unknown"
+        if service.get('random_suffix', 1):
+            random_part = ''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))
+            new_subdomain = f"{service['subdomain_prefix']}-{random_part}"
         else:
-            error_msg = port_check.get("error", "Unknown error")
-            logger.warning("%s", f"⚠️ Port verification failed: {error_msg}")
-            port_status = "unverified"
-    elif routing_mode == 'unifi' and skip_unifi:
-        # If we skipped unifi because of rotation, assume port is still verified/ok
-        port_status = "verified" 
-    else:
-        # For VPS mode, we can't easily check port open status from here (it's remote)
-        # unless we probe it from outside or trust the SSH command.
-        port_status = "assumed_open"
+            new_subdomain = service['subdomain_prefix']
 
-    logger.info("%s", f"✅ SUCCESS! {service['name']} live at: https://{full_hostname} (Port: {random_port})\n")
-    
-    response = {
-        "message": f"{service['name']} enabled successfully", 
-        "url": f"https://{full_hostname}", 
-        "port": random_port,
-        "port_status": port_status
-    }
+        full_hostname = f"{new_subdomain}.{domain_root}"
 
-    if service.get('show_regex', 1):
-        # Generate regex pattern for UI
-        regex_pattern = f"^https:\\/\\/{service['subdomain_prefix']}-[a-z0-9]{{8}}\\."
-        if domain_root:
-            regex_pattern += domain_root.replace('.', '\\.')
-        regex_pattern += ".*$"
-        response["regex"] = regex_pattern
+        logger.info("Creating/Updating DNS Record for %s...", full_hostname)
+        existing_records = cf_request("GET", "dns_records", params={"type": "A", "name": full_hostname})
+        dns_data = {"type": "A", "name": new_subdomain, "content": public_ip, "ttl": 1, "proxied": proxied}
 
-    return response
+        if existing_records and existing_records.get('result'):
+            record_id = existing_records['result'][0]['id']
+            result = cf_request("PUT", f"dns_records/{record_id}", dns_data)
+        else:
+            result = cf_request("POST", "dns_records", dns_data)
+            if result and result.get('result', {}).get('id'):
+                created_dns_record_id = result['result']['id']
+
+        if not result:
+            _rollback(unifi_session, unifi_base_url)
+            return {"error": "Failed to create DNS record"}
+
+        if routing_mode == 'unifi':
+            logger.info("Updating Origin Rule...")
+            origin_rule_name = get_setting("ORIGIN_RULE_NAME", required=False) or "Service Rotation"
+            active_hostnames = [
+                s['current_hostname']
+                for s in all_services
+                if s['enabled'] and s['current_hostname'] and routing.get_routing_mode(s) == 'unifi'
+            ]
+            if full_hostname not in active_hostnames:
+                active_hostnames.append(full_hostname)
+
+            host_list = " ".join(f'"{h}"' for h in active_hostnames)
+            new_expression = f"http.host in {{{host_list}}}"
+
+            ruleset_data = cf_request("GET", "rulesets/phases/http_request_origin/entrypoint")
+            if ruleset_data:
+                rules = ruleset_data.get('result', {}).get('rules', [])
+                target_rule = next((r for r in rules if r.get('description') == origin_rule_name), None)
+                ruleset_id = ruleset_data.get('result', {}).get('id')
+
+                if target_rule:
+                    update_data = {
+                        "expression": new_expression,
+                        "description": origin_rule_name,
+                        "action": target_rule['action'],
+                        "action_parameters": target_rule['action_parameters'],
+                        "enabled": True,
+                    }
+                    if 'origin' not in update_data['action_parameters']:
+                        update_data['action_parameters']['origin'] = {}
+                    update_data['action_parameters']['origin']['port'] = random_port
+                    cf_request("PATCH", f"rulesets/{ruleset_id}/rules/{target_rule['id']}", update_data)
+                else:
+                    new_rule_data = {
+                        "expression": new_expression,
+                        "description": origin_rule_name,
+                        "action": "route",
+                        "action_parameters": {"origin": {"port": random_port}},
+                        "enabled": True,
+                    }
+                    cf_request("PUT", f"rulesets/{ruleset_id}", {"rules": rules + [new_rule_data]})
+
+        if service.get('random_suffix', 1):
+            records = cf_request("GET", "dns_records", params={"type": "A", "name_contains": f"{service['subdomain_prefix']}-"})
+            if records:
+                for record in records.get('result', []):
+                    if should_delete_dns_record(record['name'], service['subdomain_prefix'], full_hostname):
+                        cf_request("DELETE", f"dns_records/{record['id']}")
+
+        logger.info("Updating Traefik...")
+        r = get_redis()
+        if not r:
+            _rollback(unifi_session, unifi_base_url)
+            return {"error": "Redis connection failed"}
+
+        router_name = service['router_name']
+        service_name = service['service_name']
+        target_url = service['target_url']
+
+        r.set(f"traefik/http/routers/{router_name}/rule", f"Host(`{full_hostname}`)")
+        r.set(f"traefik/http/routers/{router_name}/service", service_name)
+        r.set(f"traefik/http/routers/{router_name}/entryPoints/0", "https")
+        r.set(f"traefik/http/routers/{router_name}/tls/certResolver", "main")
+        r.set(f"traefik/http/services/{service_name}/loadbalancer/servers/0/url", target_url)
+
+        db.update_service_status(service_id, True, full_hostname, random_port)
+        with _cache_lock:
+            is_healthy = HEALTH_STATUS_CACHE.get(service_id, True)
+        mqtt_manager.publish_state(service_id, True, healthy=is_healthy)
+
+        if routing_mode == 'unifi' and not skip_unifi:
+            sync_unifi_groups(session=unifi_session, base_url=unifi_base_url)
+            time.sleep(1)
+            port_check = check_port_open(random_port, session=unifi_session, base_url=unifi_base_url)
+            port_open = port_check.get("open")
+            port_status = "verified" if port_open is True else ("unknown" if port_open is None else "unverified")
+        elif routing_mode == 'unifi' and skip_unifi:
+            port_status = "verified"
+        else:
+            port_status = "assumed_open"
+
+        logger.info("SUCCESS! %s live at: https://%s (Port: %s)", service['name'], full_hostname, random_port)
+
+        response = {
+            "message": f"{service['name']} enabled successfully",
+            "url": f"https://{full_hostname}",
+            "port": random_port,
+            "port_status": port_status,
+        }
+        if service.get('show_regex', 1):
+            response["regex"] = _build_service_regex(service, domain_root)
+        return response
+    finally:
+        if unifi_ctx is not None:
+            unifi_ctx.__exit__(None, None, None)
 
 def rotate_service(service_id, actor=None):
-    """Rotate URL for a service (turn off then on) while preserving the port"""
-    service = db.get_service(service_id)
-    if not service:
-        return {"error": "Service not found"}
-    
-    if not service['enabled']:
-        return {"error": "Service is not currently enabled"}
-    
-    current_port = service.get('current_port')
-    logger.info("%s", f"\n🔄 === ({actor if actor else 'System'}) ROTATING {service['name']} URL ===")
-    logger.info("%s", f"🔹 Preserving port: {current_port}")
-    
-    # Skip UniFi work during rotation as the internal IP/Port didn't change 
-    # and the firewall port is being preserved.
-    turn_off_service(service_id, actor=actor, quiet=True, skip_unifi=True)
-    return turn_on_service(service_id, actor=actor, preferred_port=current_port, quiet=True, skip_unifi=True)
+    """Rotate URL for a service (turn off then on) atomically while preserving the port."""
+    with _service_ops_lock:
+        service = db.get_service(service_id)
+        if not service:
+            return {"error": "Service not found"}
+        if not service['enabled']:
+            return {"error": "Service is not currently enabled"}
+
+        current_port = service.get('current_port')
+        logger.info("(%s) ROTATING %s URL (preserving port %s)", actor if actor else 'System', service['name'], current_port)
+
+        off_result = _turn_off_service_inner(service, actor=actor, quiet=True, skip_unifi=True, skip_transport=True)
+        if "error" in off_result:
+            return off_result
+
+        refreshed = db.get_service(service_id)
+        if not refreshed:
+            return {"error": "Service not found"}
+        return _turn_on_service_inner(
+            refreshed,
+            actor=actor,
+            preferred_port=current_port,
+            quiet=True,
+            skip_unifi=True,
+            skip_transport=True,
+        )
 
 # Legacy functions for backward compatibility with CLI
 # Removed cmd_off and cmd_on as they are no longer supported
@@ -2157,21 +1977,31 @@ app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024  # 2 MB upload cap
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=24)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-# SESSION_COOKIE_SECURE enabled when not in debug mode (requires HTTPS)
-if not app.debug:
+# SESSION_COOKIE_SECURE enabled by default when not in debug mode (override with SESSION_COOKIE_SECURE=0 for HTTP LAN)
+_cookie_secure_env = os.environ.get('SESSION_COOKIE_SECURE')
+if _cookie_secure_env is not None:
+    app.config['SESSION_COOKIE_SECURE'] = _cookie_secure_env.strip().lower() not in ('0', 'false', 'no')
+elif not app.debug:
     app.config['SESSION_COOKIE_SECURE'] = True
 
 @app.before_request
+def start_request_timer():
+    """Record request start time and assign a request ID for logging."""
+    g._request_start_time = time.monotonic()
+    g.request_id = uuid.uuid4().hex[:8]
+
+@app.before_request
 def check_csrf_protection():
-    """Enforce CSRF protection globally, exempting only /api/* requests with X-API-Key."""
+    """Enforce CSRF protection globally, exempting only /api/* requests with a VALID X-API-Key."""
     if not app.config.get('WTF_CSRF_ENABLED', True):
         return
     if request.method in ["POST", "PUT", "PATCH", "DELETE"]:
-        # Only exempt /api/* routes when X-API-Key is provided (never browser form routes like /redir/* or /auth/*)
-        if request.path.startswith('/api/') and request.headers.get('X-API-Key'):
-            return
-        
-        # Enforce CSRF
+        if request.path.startswith('/api/'):
+            api_key = (request.headers.get('X-API-Key') or '').strip()
+            if api_key:
+                key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+                if db.get_api_key_by_hash(key_hash):
+                    return
         csrf.protect()
 
 @app.after_request
@@ -2179,10 +2009,11 @@ def add_security_headers(response):
     """Add security headers to all responses."""
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
-    response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
-    # CSP: allow inline scripts (required by Flask-WTF and the existing templates)
+    if request.is_secure:
+        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    # CSP: restrict all resource origins strictly to self
     response.headers['Content-Security-Policy'] = (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline'; "
@@ -2213,26 +2044,8 @@ def log_request(response):
         )
     return response
 
-@app.before_request
-def start_request_timer():
-    """Record request start time and assign a request ID for logging."""
-    g._request_start_time = time.monotonic()
-    g.request_id = uuid.uuid4().hex[:8]
-
-# Use persistent secret key from environment or generate one and store it
-SECRET_KEY_FILE = os.path.join(DATA_DIR, '.secret_key')
-if os.path.exists(SECRET_KEY_FILE):
-    with open(SECRET_KEY_FILE, 'rb') as f:
-        app.secret_key = f.read()
-else:
-    app.secret_key = os.urandom(24)
-    with open(SECRET_KEY_FILE, 'wb') as f:
-        f.write(app.secret_key)
-    # Lock down permissions on the secret key file
-    try:
-        os.chmod(SECRET_KEY_FILE, 0o600)
-    except OSError:
-        pass
+# Derive domain-separated Flask session signing key (separate from DB Fernet key)
+app.secret_key = get_session_secret_key(DATA_DIR)
 
 # Track application startup time for initial setup window
 STARTUP_TIME = time.time()
@@ -2266,15 +2079,16 @@ def unauthorized():
     return redirect(url_for('login'))
 
 class User(UserMixin):
-    def __init__(self, user_id, username):
+    def __init__(self, user_id, username, has_2fa=False):
         self.id = user_id
         self.username = username
+        self.has_2fa = has_2fa
 
 @login_manager.user_loader
 def load_user(user_id):
     user = db.get_user(int(user_id))
     if user:
-        return User(user['id'], user['username'])
+        return User(user['id'], user['username'], has_2fa=bool(user.get('totp_secret')))
     return None
 
 # API Key authentication support
@@ -2282,45 +2096,31 @@ def api_key_or_login_required(f):
     """Decorator that allows either API key or session-based authentication."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        # Check for API key in header
         api_key = request.headers.get('X-API-Key')
         if api_key is not None:
-            # API key header was provided (even if empty)
-            # Strip whitespace and check if non-empty
             api_key = api_key.strip()
             if not api_key:
-                # Empty API key
                 return jsonify({"error": "Invalid API key"}), 401
-            
-            # Hash the provided key
+
             key_hash = hashlib.sha256(api_key.encode()).hexdigest()
-            # Check if key exists in database
             key_data = db.get_api_key_by_hash(key_hash)
             if key_data:
-                # Update last used timestamp
                 db.update_api_key_last_used(key_hash)
-                # Set actor name for logging
                 g.actor = f"API Key: {key_data['name']}"
-                # Continue with the request
                 return f(*args, **kwargs)
-            else:
-                # Invalid API key
-                return jsonify({"error": "Invalid API key"}), 401
-        
-        # No API key, check for session-based authentication
+
+            if not check_rate_limit_redis("apikey_fail", request.remote_addr, limit=20, window=60):
+                return jsonify({"error": "Too many invalid API key attempts. Please wait a minute."}), 429
+            return jsonify({"error": "Invalid API key"}), 401
+
         if current_user.is_authenticated:
-            # Set actor name for logging
             g.actor = f"User: {current_user.username}"
             return f(*args, **kwargs)
-        
-        # Neither authentication method succeeded
-        # For API requests (JSON expected), return 401
-        # For browser requests, redirect to login
+
         if request.path.startswith('/api/'):
             return jsonify({"error": "Authentication required. Provide X-API-Key header or log in."}), 401
-        else:
-            return login_manager.unauthorized()
-    
+        return login_manager.unauthorized()
+
     return decorated_function
 
 # ================= AUTHENTICATION =================
@@ -2396,10 +2196,11 @@ def login():
                           in_setup_window=in_setup_window,
                           setup_expired=setup_expired)
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 @login_required
 def logout():
     logout_user()
+    session.clear()
     flash('Logged out successfully', 'success')
     return redirect(url_for('login'))
 
@@ -2422,20 +2223,13 @@ def register_begin():
         return jsonify({"error": "Too many attempts. Please try again later."}), 429
     
     data = request.get_json(silent=True) or {}
-    username = data.get('username')
-    
-    if not username:
-        return jsonify({"error": "Username required"}), 400
-    
-    # Check if user already exists
-    existing_user = db.get_user_by_username(username)
-    if existing_user:
-        return jsonify({"error": "Username already exists"}), 400
-    
-    # Generate temporary user ID for this registration attempt
-    # We'll create the actual user only after successful verification
-    temp_user_id = secrets.randbelow(9000000) + 1000000
-    user_id_bytes = temp_user_id.to_bytes(4, byteorder='big')
+    username = (data.get('username') or '').strip()
+
+    if not username or not re.match(r'^[a-zA-Z0-9._-]{1,64}$', username):
+        return jsonify({"error": "Username must be 1-64 characters (letters, numbers, ., _, -)"}), 400
+
+    # Use deterministic user handle consistent with add_passkey_begin ("1" for initial admin)
+    user_id_bytes = b"1"
     
     # Get dynamic RP_ID and origin for this request
     rp_id = get_expected_rp_id()
@@ -2471,9 +2265,13 @@ def register_begin():
 
 @app.route('/auth/register/complete', methods=['POST'])
 def register_complete():
-    # Block registration if a user already exists (prevents TOCTOU race)
+    # Block registration if a user already exists or setup window expired
     if db.count_users() > 0:
         return jsonify({"error": "Registration is closed."}), 403
+    if not is_in_setup_window():
+        return jsonify({"error": "Setup window expired. Please restart the application."}), 410
+    if not check_webauthn_rate_limit(request.remote_addr):
+        return jsonify({"error": "Too many attempts. Please try again later."}), 429
 
     data = request.get_json(silent=True) or {}
     credential = data.get('credential')
@@ -2592,6 +2390,9 @@ def login_begin():
 
 @app.route('/auth/login/complete', methods=['POST'])
 def login_complete():
+    if not check_webauthn_rate_limit(request.remote_addr):
+        return jsonify({"error": "Too many attempts. Please try again later."}), 429
+
     data = request.get_json(silent=True) or {}
     credential = data.get('credential')
     
@@ -2630,7 +2431,11 @@ def login_complete():
         db_credential = db.get_credential_by_id(cred_id_hex)
         
         if not db_credential or db_credential['user_id'] != user_id:
-            logger.warning("Credential lookup failed: cred_id_hex=%s, db_credential=%s", cred_id_hex, db_credential)
+            logger.warning("Credential lookup failed for user_id=%s", user_id)
+            session.pop('authentication_challenge', None)
+            session.pop('authentication_user_id', None)
+            session.pop('authentication_rp_id', None)
+            session.pop('authentication_origin', None)
             return jsonify({"error": "Invalid credential"}), 400
         
         # Verify the authentication response
@@ -2689,13 +2494,21 @@ def login_password():
     if not pwhash or not check_password_hash(pwhash, password):
         return jsonify({"error": "Invalid credentials"}), 401
         
-    # Check if 2FA is enabled
-    if user.get('totp_secret') and pyotp:
+    # Check if 2FA is enabled (fail closed if TOTP library unavailable or secret cannot be decrypted)
+    if user.get('totp_decrypt_error'):
+        logger.error("Refusing login for user '%s': TOTP secret could not be decrypted.", user['username'])
+        return jsonify({"error": "Two-Factor Authentication verification is temporarily unavailable. Check server encryption key."}), 503
+
+    if user.get('totp_secret'):
+        if not pyotp:
+            logger.error("Refusing login for user '%s': 2FA enabled but pyotp is unavailable.", user['username'])
+            return jsonify({"error": "Two-Factor Authentication support is unavailable on the server."}), 503
         session['pre_2fa_user_id'] = user['id']
+        session['pre_2fa_expires_at'] = time.time() + 300
         return jsonify({"require_2fa": True})
-        
-    login_user(User(user['id'], user['username']))
-    
+
+    login_user(User(user['id'], user['username'], has_2fa=False))
+
     # Advise setup if not enabled
     return jsonify({"success": True, "setup_2fa": True})
 
@@ -2703,14 +2516,12 @@ def login_password():
 def check_2fa_enforcement():
     """Enforce 2FA globally if enabled (including session-authenticated /api/* calls)."""
     if current_user.is_authenticated:
-        # Skip for static resources, health probe, public redirects, and auth/settings routes
         if request.path.startswith('/static') or \
            request.path.startswith('/auth') or \
            request.path.startswith('/redir/') or \
            request.path in ('/logout', '/settings', '/healthz'):
             return
 
-        # Only exempt API routes when authenticated via a VALID X-API-Key (not arbitrary headers)
         api_key = (request.headers.get('X-API-Key') or '').strip()
         if request.path.startswith('/api') and api_key:
             key_hash = hashlib.sha256(api_key.encode()).hexdigest()
@@ -2718,61 +2529,69 @@ def check_2fa_enforcement():
                 return
 
         enforce = db.get_setting('ENFORCE_2FA') == '1'
-        user = db.get_user(current_user.id)
-        
-        # If enforced and no TOTP secret, block API or redirect UI to settings
-        if enforce and user and not user.get('totp_secret'):
+        if enforce and not getattr(current_user, 'has_2fa', False):
             if request.path.startswith('/api'):
                 return jsonify({"error": "Two-Factor Authentication is enforced globally. Please set it up in Settings."}), 403
             flash('⚠️ Two-Factor Authentication is enforced globally. Please set it up immediately to continue.', 'error')
             return redirect(url_for('settings'))
+
+_used_totp_steps = {}
 
 @app.route('/auth/login/2fa', methods=['POST'])
 def login_2fa():
     """Verify 2FA code after password check."""
     if not pyotp:
         return jsonify({"error": "2FA support not available"}), 501
-        
+
     user_id = session.get('pre_2fa_user_id')
-    if not user_id:
+    expires_at = session.get('pre_2fa_expires_at')
+    if not user_id or (expires_at is not None and time.time() > expires_at):
+        session.pop('pre_2fa_user_id', None)
+        session.pop('pre_2fa_expires_at', None)
         return jsonify({"error": "Session expired, please login again"}), 400
-        
+
     # Rate limit: 5 attempts per 5 minutes per user
     if not check_2fa_rate_limit(str(user_id)):
         return jsonify({"error": "Too many 2FA attempts. Please wait 5 minutes before trying again."}), 429
-        
+
     data = request.get_json(silent=True) or request.form
-    code = data.get('code')
-    
+    code = (data.get('code') or '').strip()
+
     if not code:
         return jsonify({"error": "Code required"}), 400
-        
+
     user = db.get_user(user_id)
     if not user or not user.get('totp_secret'):
         return jsonify({"error": "User invalid"}), 400
-        
+
     totp = pyotp.TOTP(user['totp_secret'])
+    current_step = int(time.time() // 30)
     if totp.verify(code):
-        # Clear rate limit on successful auth
+        with _auth_lock:
+            if _used_totp_steps.get(user['id']) == current_step:
+                return jsonify({"error": "This authentication code has already been used. Wait for the next code."}), 400
+            _used_totp_steps[user['id']] = current_step
         r = get_redis()
         if r:
             try:
                 r.delete(f"rate_limit:2fa:{user_id}")
             except redis.RedisError:
                 pass
-        login_user(User(user['id'], user['username']))
+        login_user(User(user['id'], user['username'], has_2fa=True))
         session.pop('pre_2fa_user_id', None)
+        session.pop('pre_2fa_expires_at', None)
         return jsonify({"success": True})
-    
+
     # Check Recovery Codes
     unused_codes = db.get_unused_recovery_codes(user['id'])
     for rc in unused_codes:
         if check_password_hash(rc['code_hash'], code):
             db.mark_recovery_code_used(rc['id'])
-            login_user(User(user['id'], user['username']))
+            login_user(User(user['id'], user['username'], has_2fa=True))
             session.pop('pre_2fa_user_id', None)
+            session.pop('pre_2fa_expires_at', None)
             return jsonify({"success": True, "message": "Logged in with recovery code"})
-    
+
     return jsonify({"error": "Invalid authentication code"}), 400
 
 @app.route('/auth/password/change', methods=['POST'])
@@ -2896,6 +2715,9 @@ def add_passkey_complete():
         return jsonify({"success": True})
     except Exception as e:
         logger.warning("Failed to add passkey: %s", e)
+        session.pop('add_passkey_challenge', None)
+        session.pop('add_passkey_rp_id', None)
+        session.pop('add_passkey_origin', None)
         return jsonify({"error": "Failed to verify passkey."}), 400
 
 @app.route('/auth/passkey/delete/<credential_id>', methods=['POST'])
@@ -2905,7 +2727,13 @@ def delete_passkey(credential_id):
     cred = db.get_credential_by_id(credential_id)
     if not cred or cred['user_id'] != current_user.id:
         return jsonify({"error": "Credential not found or access denied"}), 404
-    
+
+    # Prevent account lockout by blocking deletion of the sole authentication method
+    user = db.get_user(current_user.id)
+    all_creds = db.get_credentials_for_user(current_user.id)
+    if len(all_creds) <= 1 and (not user or not user.get('password_hash')):
+        return jsonify({"error": "Cannot delete your only passkey unless a password is set."}), 400
+
     try:
         db.delete_credential(credential_id)
         return jsonify({"success": True})
@@ -2926,7 +2754,7 @@ def setup_2fa_begin():
     
     # Generate URI
     user = db.get_user(current_user.id)
-    uri = pyotp.totp.TOTP(secret).provisioning_uri(name=user['username'], issuer_name="Traefik Control")
+    uri = pyotp.totp.TOTP(secret).provisioning_uri(name=user['username'], issuer_name="RouteGhost")
     
     # Generate QR Code
     img = qrcode.make(uri)
@@ -3014,33 +2842,37 @@ def index():
         return redirect(url_for('onboarding'))
     
     services = db.get_all_services()
-    
-    # Inject health status
+
+    # Inject health status safely under lock
+    with _cache_lock:
+        health_snapshot = dict(HEALTH_STATUS_CACHE)
     for service in services:
         if service['enabled']:
-            service['healthy'] = HEALTH_STATUS_CACHE.get(service['id'], True)
-            
-    settings = db.get_all_settings()
-    
+            service['healthy'] = health_snapshot.get(service['id'], True)
+
+    raw_settings = db.get_all_settings()
+    settings = {k: ("" if k in SENSITIVE_SETTINGS else v) for k, v in raw_settings.items()}
+
     # Get firewall status
     firewall_enabled = True
     rule_info = check_unifi_rule()
     if rule_info and rule_info.get("enabled") is False:
         firewall_enabled = False
-        
+
     return render_template('index.html', services=services, settings=settings, firewall_enabled=firewall_enabled)
 
 @app.route('/onboarding', methods=['GET'])
 @login_required
 def onboarding():
-    """Show onboarding wizard for new users"""
+    """Show onboarding wizard for new users (never echoing plaintext secrets)."""
     user = db.get_user(current_user.id)
     if user and user.get('onboarding_completed'):
-        # Already completed onboarding, redirect to home
         return redirect(url_for('index'))
-    
-    settings = db.get_all_settings()
-    return render_template('onboarding.html', settings=settings)
+
+    raw_settings = db.get_all_settings()
+    configured_secrets = {k for k in SENSITIVE_SETTINGS if raw_settings.get(k)}
+    settings = {k: ("" if k in SENSITIVE_SETTINGS else v) for k, v in raw_settings.items()}
+    return render_template('onboarding.html', settings=settings, configured_secrets=configured_secrets)
 
 # Whitelist of settings that can be modified via web UI
 # This prevents unauthorized modification of internal settings
@@ -3059,40 +2891,77 @@ ALLOWED_USER_SETTINGS = {
     'VPS_HOST', 'VPS_SSH_USER', 'VPS_SSH_PORT', 'VPS_SSH_KEY',
     'WG_CLIENT_ADDRESS', 'WG_PRIVATE_KEY', 'WG_SERVER_ENDPOINT',
     'WG_SERVER_PUBLIC_KEY', 'WG_ALLOWED_IPS',
-    'MQTT_ENABLED', 'MQTT_HOST', 'MQTT_PORT', 'MQTT_USER', 'MQTT_PASS', 'MQTT_DISCOVERY_PREFIX',
+    'MQTT_ENABLED', 'MQTT_HOST', 'MQTT_PORT', 'MQTT_USER', 'MQTT_PASS', 'MQTT_TLS', 'MQTT_DISCOVERY_PREFIX',
 }
+
+_VALID_ROUTING_MODES = frozenset({'unifi', 'vps', 'global'})
+
+def _validate_setting_value(key, value):
+    """Validate critical setting formats before persisting. Returns error string or None."""
+    if not value:
+        return None
+    val = str(value).strip()
+    if key == 'WG_CLIENT_ADDRESS' and '/' not in val:
+        return f'Error saving {key}: Must be in CIDR format (e.g. 10.0.0.2/24)'
+    if key == 'WG_SERVER_ENDPOINT' and ':' not in val:
+        return f'Error saving {key}: Must be in IP:Port format'
+    if key == 'CF_ZONE_ID' and not _CF_ZONE_ID_RE.match(val):
+        return f'Error saving {key}: Must be a 32-character hexadecimal Cloudflare Zone ID'
+    if key == 'DOMAIN_ROOT' and not _DOMAIN_ROOT_RE.match(val):
+        return f'Error saving {key}: Must be a valid domain name (e.g. example.com)'
+    if key == 'UNIFI_HOST' and not _validate_host_str(val):
+        return f'Error saving {key}: Must be a valid hostname or IP[:port]'
+    return None
+
+def _is_blocked_2fa_disable(key, value):
+    """Prevent a user without 2FA from disabling global ENFORCE_2FA."""
+    if key == 'ENFORCE_2FA' and str(value) != '1':
+        if db.get_setting('ENFORCE_2FA') == '1' and not getattr(current_user, 'has_2fa', False):
+            return True
+    return False
 
 @app.route('/onboarding/complete', methods=['POST'])
 @login_required
 def onboarding_complete():
     """Complete onboarding and save all settings"""
     try:
-        # Only save whitelisted settings
         saved_count = 0
         rejected_count = 0
+        unifi_changed = False
         for key in request.form:
+            if key == 'csrf_token':
+                continue
             if key in ALLOWED_USER_SETTINGS:
                 value = request.form[key]
+                if key in SENSITIVE_SETTINGS and value == "":
+                    continue
+                if _is_blocked_2fa_disable(key, value):
+                    rejected_count += 1
+                    continue
                 old_value = db.get_setting(key)
                 if old_value != value and key in ['VPS_HOST', 'VPS_SSH_KEY', 'VPS_SSH_PORT']:
                     db.delete_setting('VPS_SSH_HOST_KEY')
                     logger.info("Cleared VPS_SSH_HOST_KEY due to VPS config change during onboarding.")
+                if old_value != value and (key.startswith('UNIFI_') or key == 'FIREWALL_TYPE'):
+                    unifi_changed = True
                 db.set_setting(key, value)
                 saved_count += 1
             else:
                 logger.warning("Security: Rejected attempt to set disallowed setting '%s' via onboarding", key)
                 rejected_count += 1
-        
-        # Mark onboarding as completed
+
+        if unifi_changed:
+            invalidate_unifi_cache()
+
         db.update_user_onboarding_status(current_user.id, True)
-        
+
         if rejected_count > 0:
             flash(f'Setup completed! Saved {saved_count} settings. ({rejected_count} invalid settings were ignored)', 'warning')
         else:
             flash('Setup completed successfully!', 'success')
         return redirect(url_for('index'))
     except Exception as e:
-        logger.warning("%s", f"⚠️ Unexpected error in onboarding_complete: {str(e)}")
+        logger.warning("Unexpected error in onboarding_complete: %s", e)
         flash('An unexpected error occurred during setup. Please try again.', 'error')
         return redirect(url_for('onboarding'))
 
@@ -3111,7 +2980,9 @@ def new_service():
             random_suffix = 1 if request.form.get('random_suffix') else 0
             show_regex = 1 if request.form.get('show_regex') else 0
             routing_mode = request.form.get('routing_mode', 'unifi')
-            
+            if routing_mode not in _VALID_ROUTING_MODES:
+                raise ValueError("Invalid routing mode (must be 'unifi', 'vps', or 'global')")
+
             new_id = db.add_service(
                 name=name,
                 router_name=router_name,
@@ -3159,40 +3030,45 @@ def edit_service(service_id):
             random_suffix = 1 if request.form.get('random_suffix') else 0
             show_regex = 1 if request.form.get('show_regex') else 0
             routing_mode = request.form.get('routing_mode', 'unifi')
-            
-            # If service is active and routing identifiers changed, clean up old Redis/DNS entries first
-            identifiers_changed = (
-                service.get('router_name') != router_name
-                or service.get('service_name') != service_name
-                or service.get('subdomain_prefix') != subdomain_prefix
-                or service.get('routing_mode', 'unifi') != routing_mode
-            )
-            was_enabled = bool(service.get('enabled'))
-            if was_enabled and identifiers_changed:
-                logger.info("Service '%s' routing identifiers changed while active; cleaning up old route first...", service['name'])
-                turn_off_service(service_id, quiet=True)
+            if routing_mode not in _VALID_ROUTING_MODES:
+                raise ValueError("Invalid routing mode (must be 'unifi', 'vps', or 'global')")
 
-            db.update_service(
-                service_id,
-                name=name,
-                router_name=router_name,
-                service_name=service_name,
-                target_url=target_url,
-                subdomain_prefix=subdomain_prefix,
-                random_suffix=random_suffix,
-                show_regex=show_regex,
-                routing_mode=routing_mode
-            )
-            
-            # Update MQTT
-            updated_service = db.get_service(service_id)
-            if updated_service:
-                mqtt_manager.publish_discovery(updated_service)
-            
-            # If service was active, refresh the external configuration (Redis, DNS, etc.)
-            if was_enabled:
-                logger.info("🔄 Service '%s' is active, refreshing configuration...", service['name'])
-                turn_on_service(service_id, force=True)
+            with _service_ops_lock:
+                current_svc = db.get_service(service_id)
+                if not current_svc:
+                    flash('Service not found', 'error')
+                    return redirect(url_for('index'))
+
+                identifiers_changed = (
+                    current_svc.get('router_name') != router_name
+                    or current_svc.get('service_name') != service_name
+                    or current_svc.get('subdomain_prefix') != subdomain_prefix
+                    or current_svc.get('routing_mode', 'unifi') != routing_mode
+                )
+                was_enabled = bool(current_svc.get('enabled'))
+                if was_enabled and identifiers_changed:
+                    logger.info("Service '%s' routing identifiers changed while active; cleaning up old route first...", current_svc['name'])
+                    turn_off_service(service_id, quiet=True)
+
+                db.update_service(
+                    service_id,
+                    name=name,
+                    router_name=router_name,
+                    service_name=service_name,
+                    target_url=target_url,
+                    subdomain_prefix=subdomain_prefix,
+                    random_suffix=random_suffix,
+                    show_regex=show_regex,
+                    routing_mode=routing_mode
+                )
+
+                updated_service = db.get_service(service_id)
+                if updated_service:
+                    mqtt_manager.publish_discovery(updated_service)
+
+                if was_enabled:
+                    logger.info("Service '%s' is active, refreshing configuration...", current_svc['name'])
+                    turn_on_service(service_id, force=True)
                 
             flash('Service updated successfully!', 'success')
             return redirect(url_for('index'))
@@ -3215,32 +3091,34 @@ def settings():
             saved_count = 0
             rejected_count = 0
             mqtt_changed = False
+            unifi_changed = False
             for key in request.form:
                 if key == 'csrf_token':
                     continue
-                    
+
                 if key in ALLOWED_USER_SETTINGS:
                     value = request.form[key]
 
                     # Preserve existing sensitive secrets when form input is submitted blank
                     if key in SENSITIVE_SETTINGS and value == "":
                         continue
-                    
-                    # Basic Validation
-                    if key == 'WG_CLIENT_ADDRESS' and value:
-                        if '/' not in value:
-                            flash(f'Error saving {key}: Must be in CIDR format (e.g. 10.0.0.2/24)', 'error')
-                            continue
-                    
-                    if key == 'WG_SERVER_ENDPOINT' and value:
-                        if ':' not in value:
-                            flash(f'Error saving {key}: Must be in IP:Port format', 'error')
-                            continue
+
+                    if _is_blocked_2fa_disable(key, value):
+                        flash('Cannot disable ENFORCE_2FA until you set up Two-Factor Authentication.', 'error')
+                        rejected_count += 1
+                        continue
+
+                    validation_err = _validate_setting_value(key, value)
+                    if validation_err:
+                        flash(validation_err, 'error')
+                        continue
 
                     old_value = db.get_setting(key)
                     if old_value != value and key in ['VPS_HOST', 'VPS_SSH_KEY', 'VPS_SSH_PORT']:
                         db.delete_setting('VPS_SSH_HOST_KEY')
                         logger.info("Cleared VPS_SSH_HOST_KEY due to VPS config change.")
+                    if old_value != value and (key.startswith('UNIFI_') or key == 'FIREWALL_TYPE'):
+                        unifi_changed = True
 
                     db.set_setting(key, value)
                     if key.startswith("MQTT_"):
@@ -3249,12 +3127,15 @@ def settings():
                 else:
                     logger.warning("Security: Rejected attempt to set disallowed setting '%s' via settings page", key)
                     rejected_count += 1
-            
+
+            if unifi_changed:
+                invalidate_unifi_cache()
+
             if mqtt_changed:
                 try:
                     mqtt_manager.reload()
                 except Exception as e:
-                    logger.warning("%s", f"⚠️ Failed to reload MQTT: {e}")
+                    logger.warning("Failed to reload MQTT: %s", e)
             
             if rejected_count > 0:
                 flash(f'Settings saved! Updated {saved_count} settings. ({rejected_count} invalid settings were ignored)', 'warning')
@@ -3338,8 +3219,8 @@ def health_check():
         health["database"] = "error"
         overall_healthy = False
 
-    # Redis connectivity
-    r = get_redis()
+    # Redis connectivity (fast 1s timeout so Docker's 5s HEALTHCHECK never false-fails)
+    r = get_redis(socket_timeout=1, connect_timeout=1)
     if r:
         try:
             r.ping()
@@ -3530,32 +3411,40 @@ def api_diagnose_service(service_id):
             "target_url": actual_target_url
         }
     
-    # Check firewall status
-    rule_info = check_unifi_rule()
-    if rule_info is None:
-        diagnostics["checks"]["firewall"] = {
-            "status": "info",
-            "message": "Firewall control not configured"
-        }
-    elif rule_info.get("enabled"):
-        diagnostics["checks"]["firewall"] = {
-            "status": "ok",
-            "message": "Firewall rule is enabled",
-            "port": rule_info.get("port")
-        }
+    service_routing_mode = routing.get_routing_mode(service)
+
+    # Check firewall status (UniFi mode only)
+    if service_routing_mode == 'unifi':
+        rule_info = check_unifi_rule()
+        if rule_info is None:
+            diagnostics["checks"]["firewall"] = {
+                "status": "info",
+                "message": "Firewall control not configured"
+            }
+        elif rule_info.get("enabled"):
+            diagnostics["checks"]["firewall"] = {
+                "status": "ok",
+                "message": "Firewall rule is enabled",
+                "port": rule_info.get("port")
+            }
+        else:
+            diagnostics["checks"]["firewall"] = {
+                "status": "warning",
+                "message": "Firewall rule is disabled",
+                "port": rule_info.get("port")
+            }
     else:
         diagnostics["checks"]["firewall"] = {
-            "status": "warning",
-            "message": "Firewall rule is disabled",
-            "port": rule_info.get("port")
+            "status": "info",
+            "message": "VPS Gateway mode active (home firewall not required)"
         }
-    
+
     # Check DNS record
     if service.get('current_hostname'):
         domain_root = get_setting("DOMAIN_ROOT", required=False)
         if domain_root:
-            records = cf_request("GET", f"dns_records?type=A&name={service['current_hostname']}")
-            
+            records = cf_request("GET", "dns_records", params={"type": "A", "name": service['current_hostname']})
+
             if records and records.get('result'):
                 dns_record = records['result'][0]
                 diagnostics["checks"]["dns"] = {
@@ -3581,21 +3470,20 @@ def api_diagnose_service(service_id):
             "status": "info",
             "message": "No current hostname - service may not have been activated yet"
         }
-    
-    # Check Cloudflare Origin Rule
-    if service.get('current_hostname'):
+
+    # Check Cloudflare Origin Rule (UniFi / Cloudflare Proxy mode only)
+    if service.get('current_hostname') and service_routing_mode == 'unifi':
         origin_rule_name = get_setting("ORIGIN_RULE_NAME", required=False) or "Service Rotation"
-        
+
         ruleset_data = cf_request("GET", "rulesets/phases/http_request_origin/entrypoint")
         if ruleset_data:
             rules = ruleset_data.get('result', {}).get('rules', [])
             target_rule = next((r for r in rules if r.get('description') == origin_rule_name), None)
-            
+
             if target_rule:
-                # Check if hostname is in expression
                 expression = target_rule.get('expression', '')
                 hostname = service['current_hostname']
-                
+
                 if f'"{hostname}"' in expression:
                     port = target_rule.get('action_parameters', {}).get('origin', {}).get('port')
                     diagnostics["checks"]["origin_rule"] = {
@@ -3621,16 +3509,11 @@ def api_diagnose_service(service_id):
                 "status": "fail",
                 "message": "Cannot retrieve origin rules from Cloudflare"
             }
-    
-    # Check backend host connectivity
+
+    # Check backend host connectivity (streaming to avoid buffering large bodies)
     target_url = service['target_url']
     try:
-        # Parse URL to validate it
         parsed_url = urlparse(target_url)
-        
-        # Basic SSRF protection: only allow http/https schemes
-        # Note: Checking internal IPs (e.g., 192.168.x.x) is the intended use case
-        # as this application manages access to internal backend services
         if parsed_url.scheme not in ['http', 'https']:
             diagnostics["checks"]["backend_host"] = {
                 "status": "info",
@@ -3638,40 +3521,36 @@ def api_diagnose_service(service_id):
                 "target": target_url
             }
         else:
-            response = requests.get(target_url, timeout=5, allow_redirects=False, verify=False)  # nosec B501
-            
-            # Categorize responses more accurately
-            if 200 <= response.status_code < 300:
-                # 2xx: Success - host is responding correctly
+            with requests.get(target_url, timeout=5, allow_redirects=False, verify=False, stream=True) as response:  # nosec B501
+                status_code = response.status_code
+
+            if 200 <= status_code < 300:
                 diagnostics["checks"]["backend_host"] = {
                     "status": "ok",
                     "message": "Backend host is responding",
                     "target": target_url,
-                    "status_code": response.status_code
+                    "status_code": status_code
                 }
-            elif 300 <= response.status_code < 400:
-                # 3xx: Redirects (kept for clarity, though allow_redirects=True means this won't trigger)
+            elif 300 <= status_code < 400:
                 diagnostics["checks"]["backend_host"] = {
                     "status": "ok",
                     "message": "Backend host is responding (redirect)",
                     "target": target_url,
-                    "status_code": response.status_code
+                    "status_code": status_code
                 }
-            elif 400 <= response.status_code < 500:
-                # 4xx: Client errors - host is reachable but may have config issues
+            elif 400 <= status_code < 500:
                 diagnostics["checks"]["backend_host"] = {
                     "status": "warning",
-                    "message": f"Backend host returned client error (HTTP {response.status_code})",
+                    "message": f"Backend host returned client error (HTTP {status_code})",
                     "target": target_url,
-                    "status_code": response.status_code
+                    "status_code": status_code
                 }
             else:
-                # 5xx: Server errors - host is reachable but has internal errors
                 diagnostics["checks"]["backend_host"] = {
                     "status": "warning",
-                    "message": f"Backend host returned server error (HTTP {response.status_code})",
+                    "message": f"Backend host returned server error (HTTP {status_code})",
                     "target": target_url,
-                    "status_code": response.status_code
+                    "status_code": status_code
                 }
     except requests.exceptions.Timeout:
         diagnostics["checks"]["backend_host"] = {
@@ -3714,17 +3593,18 @@ def api_diagnose_service(service_id):
 @app.route('/api/services/<int:service_id>', methods=['DELETE'])
 @api_key_or_login_required
 def api_delete_service(service_id):
-    service = db.get_service(service_id)
-    if not service:
-        return jsonify({"error": "Service not found"}), 404
-    
-    # If service is enabled, turn it off first
-    if service['enabled']:
-        turn_off_service(service_id)
-    
-    db.delete_service(service_id)
-    # Update MQTT
-    mqtt_manager.remove_discovery(service_id)
+    with _service_ops_lock:
+        service = db.get_service(service_id)
+        if not service:
+            return jsonify({"error": "Service not found"}), 404
+
+        if service['enabled']:
+            turn_off_service(service_id)
+
+        db.delete_service(service_id)
+        with _cache_lock:
+            HEALTH_STATUS_CACHE.pop(service_id, None)
+        mqtt_manager.remove_discovery(service_id)
     return jsonify({"message": "Service deleted successfully"})
 
 @app.route('/api/logs', methods=['GET'])
@@ -3797,8 +3677,8 @@ def api_sync_firewall():
         sync_unifi_groups()
         return jsonify({"message": "Firewall sync triggered"})
     except Exception as e:
-        logger.error("Error reading log file: %s", e)
-        return jsonify({"error": "Failed to read log file."}), 500
+        logger.error("Error syncing firewall groups: %s", e)
+        return jsonify({"error": "Failed to sync firewall groups."}), 500
 
 @app.route('/api/firewall/rotate', methods=['POST'])
 @api_key_or_login_required
@@ -3809,25 +3689,45 @@ def api_rotate_firewall_port():
         return jsonify(result), 400
     return jsonify(result)
 
+def _generate_complex_password(length=16):
+    """Generate a random password guaranteed to satisfy complexity requirements."""
+    symbols = '!@#$%^&*'
+    required = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+        secrets.choice(symbols),
+    ]
+    alphabet = string.ascii_letters + string.digits + symbols
+    rest = [secrets.choice(alphabet) for _ in range(max(length - len(required), 8))]
+    chars = required + rest
+    secrets.SystemRandom().shuffle(chars)
+    return ''.join(chars)
+
 @app.route('/api/users/<username>/reset-password', methods=['POST'])
 @login_required
 def api_reset_password(username):
-    """Reset password for the currently authenticated user."""
-    # Check rate limit (5 attempts per minute)
+    """Reset password for the currently authenticated user (requires current password if set)."""
     if not check_rate_limit_redis("reset", request.remote_addr):
         return jsonify({"error": "Too many attempts. Please try again in a minute."}), 429
 
-    user = db.get_user_by_username(username)
+    # Check ownership before DB lookup to prevent username existence oracle
+    if username != current_user.username:
+        return jsonify({"error": "Forbidden: cannot reset another user's password"}), 403
+
+    user = db.get_user(current_user.id)
     if not user:
         return jsonify({"error": "User not found"}), 404
 
-    if user['id'] != current_user.id:
-        return jsonify({"error": "Forbidden: cannot reset another user's password"}), 403
-        
-    # Generate random password meeting complexity requirements
-    alphabet = string.ascii_letters + string.digits + '!@#$%^&*'
-    password = ''.join(secrets.choice(alphabet) for i in range(12))
-    
+    data = request.get_json(silent=True) or request.form or {}
+    if user.get('password_hash'):
+        current_password = data.get('current_password')
+        if not current_password:
+            return jsonify({"error": "Current password is required to reset password"}), 400
+        if not check_password_hash(user['password_hash'], current_password):
+            return jsonify({"error": "Current password is incorrect"}), 403
+
+    password = _generate_complex_password(16)
     pwhash = generate_password_hash(password)
     try:
         db.update_user_password(user['id'], pwhash)
@@ -3839,16 +3739,7 @@ def api_reset_password(username):
 
 def _is_valid_discord_webhook(url):
     """Validate that a webhook URL targets an official Discord webhook endpoint."""
-    try:
-        parsed = urlparse(url)
-        allowed_hosts = {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
-        return (
-            parsed.scheme == "https"
-            and parsed.hostname in allowed_hosts
-            and parsed.path.startswith("/api/webhooks/")
-        )
-    except Exception:
-        return False
+    return _sanitize_discord_webhook_url(url) is not None
 
 @app.route('/api/notifications/test', methods=['POST'])
 @login_required
@@ -3856,13 +3747,20 @@ def api_test_notification():
     """Send a test notification to Discord."""
     data = request.get_json(silent=True) or {}
     webhook_url = data.get('webhook_url') or get_setting("DISCORD_WEBHOOK_URL", required=False)
-    
+
     if not webhook_url:
         return jsonify({"error": "No Webhook URL provided"}), 400
     if not _is_valid_discord_webhook(webhook_url):
         return jsonify({"error": "Invalid Discord Webhook URL"}), 400
-        
-    send_discord_notification("🔔 **Test Notification**\nTraefik Route Control is connected to Discord!", title="System Info", webhook_url=webhook_url, msg_type='test')
+
+    sent = send_discord_notification(
+        "🔔 **Test Notification**\nRouteGhost is connected to Discord!",
+        title="System Info",
+        webhook_url=webhook_url,
+        msg_type='test',
+    )
+    if not sent:
+        return jsonify({"error": "Failed to deliver Discord test notification."}), 502
     return jsonify({"success": True})
 
 @app.route('/api/settings/backup', methods=['GET'])
@@ -3872,10 +3770,10 @@ def api_backup_settings():
     all_settings = db.get_all_settings()
     settings = {k: v for k, v in all_settings.items() if k not in SENSITIVE_SETTINGS}
     json_str = json.dumps(settings, indent=2)
-    
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"traefik_control_backup_{timestamp}.json"
-    
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    filename = f"routeghost_backup_{timestamp}.json"
+
     response = make_response(json_str)
     response.headers['Content-Type'] = 'application/json'
     response.headers['Content-Disposition'] = f'attachment; filename={filename}'
@@ -3887,44 +3785,58 @@ def api_restore_settings():
     """Restore settings from JSON file."""
     if 'file' not in request.files:
         return jsonify({"error": "No file part"}), 400
-    
+
     file = request.files['file']
     if file.filename == '':
         return jsonify({"error": "No selected file"}), 400
-        
+
     if file:
         try:
             data = json.load(file)
             if not isinstance(data, dict):
-                 return jsonify({"error": "Invalid JSON format: expected a dictionary"}), 400
-            
+                return jsonify({"error": "Invalid JSON format: expected a dictionary"}), 400
+
             count = 0
             rejected_count = 0
             mqtt_changed = False
+            unifi_changed = False
             for key, value in data.items():
                 if key not in ALLOWED_USER_SETTINGS:
                     logger.warning("Security: Rejected attempt to restore disallowed setting '%s' via backup restore", key)
                     rejected_count += 1
                     continue
-                str_val = str(value)
+                if value is None or isinstance(value, (dict, list)):
+                    rejected_count += 1
+                    continue
+                str_val = "1" if value is True else ("0" if value is False else str(value))
+                if _is_blocked_2fa_disable(key, str_val):
+                    rejected_count += 1
+                    continue
+                if _validate_setting_value(key, str_val):
+                    rejected_count += 1
+                    continue
                 old_value = db.get_setting(key)
                 if old_value != str_val and key in ('VPS_HOST', 'VPS_SSH_KEY', 'VPS_SSH_PORT'):
                     db.delete_setting('VPS_SSH_HOST_KEY')
                     logger.info("Cleared VPS_SSH_HOST_KEY due to VPS config change during restore.")
+                if old_value != str_val and (key.startswith('UNIFI_') or key == 'FIREWALL_TYPE'):
+                    unifi_changed = True
                 db.set_setting(key, str_val)
                 if key.startswith('MQTT_'):
                     mqtt_changed = True
                 count += 1
+            if unifi_changed:
+                invalidate_unifi_cache()
             if mqtt_changed:
                 try:
                     mqtt_manager.reload()
                 except Exception as e:
                     logger.warning("Failed to reload MQTT after restore: %s", e)
-            
+
             msg = f"Restored {count} settings successfully"
             if rejected_count > 0:
-                msg += f" ({rejected_count} sensitive settings were skipped)"
-            
+                msg += f" ({rejected_count} disallowed or invalid settings were skipped)"
+
             return jsonify({"success": True, "message": msg})
         except json.JSONDecodeError:
             return jsonify({"error": "Invalid JSON file"}), 400
@@ -3939,19 +3851,32 @@ def api_save_setting():
     data = request.get_json(silent=True) or {}
     if 'key' not in data or 'value' not in data:
         return jsonify({"error": "Invalid request data"}), 400
-    
+
     key = data['key']
     if key not in ALLOWED_USER_SETTINGS:
         logger.warning("Security: Rejected attempt to set disallowed setting '%s' via API", key)
         return jsonify({"error": "Setting not allowed to be modified via API"}), 403
-    
+
+    raw_val = data['value']
+    if raw_val is None or isinstance(raw_val, (dict, list)):
+        return jsonify({"error": "Setting value must be a string, number, or boolean"}), 400
+    value = "1" if raw_val is True else ("0" if raw_val is False else str(raw_val))
+
+    if _is_blocked_2fa_disable(key, value):
+        return jsonify({"error": "Cannot disable ENFORCE_2FA until you set up Two-Factor Authentication"}), 403
+
+    validation_err = _validate_setting_value(key, value)
+    if validation_err:
+        return jsonify({"error": validation_err}), 400
+
     try:
         old_value = db.get_setting(key)
-        value = data['value']
         if old_value != value and key in ('VPS_HOST', 'VPS_SSH_KEY', 'VPS_SSH_PORT'):
             db.delete_setting('VPS_SSH_HOST_KEY')
             logger.info("Cleared VPS_SSH_HOST_KEY due to VPS config change via API.")
         db.set_setting(key, value)
+        if old_value != value and (key.startswith('UNIFI_') or key == 'FIREWALL_TYPE'):
+            invalidate_unifi_cache()
         if key.startswith('MQTT_'):
             try:
                 mqtt_manager.reload()
@@ -3959,8 +3884,8 @@ def api_save_setting():
                 logger.warning("Failed to reload MQTT after API setting update: %s", e)
         return jsonify({"message": f"Setting '{key}' saved successfully"})
     except Exception as e:
-        logger.error("Error reading log file: %s", e)
-        return jsonify({"error": "Failed to read log file."}), 500
+        logger.error("Error saving setting '%s': %s", key, e)
+        return jsonify({"error": "Failed to save setting."}), 500
 
 @app.route('/api/test/mqtt', methods=['POST'])
 @login_required
@@ -3968,42 +3893,51 @@ def test_mqtt_connection_route():
     client = None
     try:
         data = request.get_json(silent=True) or {}
-        host = data.get('host') or get_setting('MQTT_HOST', required=False)
-        port = int(data.get('port') or get_setting('MQTT_PORT', required=False) or 1883)
-        username = data.get('username') or get_setting('MQTT_USER', required=False)
-        password = data.get('password') or get_setting('MQTT_PASS', required=False)
-        
-        if not host:
-            return jsonify({"error": "Host is required"}), 400
-            
+        saved_host = (get_setting('MQTT_HOST', required=False) or '').strip()
+        saved_port = int(get_setting('MQTT_PORT', required=False) or 1883)
+        host = (data.get('host') or saved_host or '').strip()
+        port = int(data.get('port') or saved_port)
+        if not host or not _validate_host_str(host) or not (1 <= port <= 65535):
+            return jsonify({"error": "Valid host and port are required"}), 400
+
+        # Never send stored MQTT credentials to a different host/port
+        use_stored = (host == saved_host and port == saved_port)
+        username = data.get('username') or (get_setting('MQTT_USER', required=False) if use_stored else None)
+        password = data.get('password') or (get_setting('MQTT_PASS', required=False) if use_stored else None)
+
         import paho.mqtt.client as mqtt
-        
-        # Create a temporary client compatible with paho-mqtt 2.x
         if hasattr(mqtt, "CallbackAPIVersion"):
             client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
         else:
             client = mqtt.Client()
         if username:
             client.username_pw_set(username, password)
-            
-        # Try to connect
+        if db.get_setting("MQTT_TLS", "0") == "1" or port == 8883:
+            client.tls_set()
+
+        connected_event = threading.Event()
+        conn_rc = {"rc": None}
+
+        def _on_connect(_c, _u, _f, rc):
+            conn_rc["rc"] = rc
+            connected_event.set()
+
+        client.on_connect = _on_connect
         client.connect(host, port, 5)
         client.loop_start()
-        time.sleep(1)  # Give it a moment
-        
-        if client.is_connected():
+        connected_event.wait(timeout=3)
+
+        if connected_event.is_set() and conn_rc["rc"] == 0:
             return jsonify({"message": "MQTT Connection Successful!"})
-        else:
-            return jsonify({"error": "Could not connect to MQTT Broker"}), 400
-            
+        return jsonify({"error": "Could not connect to MQTT Broker"}), 400
     except Exception as e:
         logger.warning("MQTT test connection failed: %s", e)
         return jsonify({"error": "Could not connect to MQTT Broker."}), 400
     finally:
         if client is not None:
             try:
-                client.loop_stop()
                 client.disconnect()
+                client.loop_stop()
             except Exception:
                 pass
 
@@ -4011,17 +3945,31 @@ def test_mqtt_connection_route():
 @login_required
 def api_test_redis():
     data = request.get_json(silent=True) or {}
-    host = data.get('host') or get_setting('REDIS_HOST', required=False)
-    port = data.get('port') or get_setting('REDIS_PORT', required=False) or 6379
-    password = data.get('password') or get_setting('REDIS_PASS', required=False) or None
-    
+    saved_host = (get_setting('REDIS_HOST', required=False) or '').strip()
+    saved_port = int(get_setting('REDIS_PORT', required=False) or 6379)
+    host = (data.get('host') or saved_host or '').strip()
     try:
-        r = redis.Redis(host=host, port=int(port), password=password, socket_timeout=5)
-        r.ping()
+        port = int(data.get('port') or saved_port)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid Redis port."}), 400
+
+    if not host or not _validate_host_str(host) or not (1 <= port <= 65535):
+        return jsonify({"error": "Valid Redis host and port are required."}), 400
+
+    # Never send stored Redis password to a different host/port
+    use_stored = (host == saved_host and port == saved_port)
+    password = data.get('password') or (get_setting('REDIS_PASS', required=False) if use_stored else None) or None
+
+    try:
+        r = redis.Redis(host=host, port=port, password=password, socket_timeout=5, socket_connect_timeout=5)
+        try:
+            r.ping()
+        finally:
+            r.close()
         return jsonify({"message": "Redis connection successful!"})
     except Exception as e:
-        logger.error("Error reading log file: %s", e)
-        return jsonify({"error": "Failed to read log file."}), 500
+        logger.warning("Redis test connection failed: %s", e)
+        return jsonify({"error": "Could not connect to Redis server."}), 400
 
 @app.route('/api/test/redis/clear', methods=['POST'])
 @login_required
@@ -4030,97 +3978,113 @@ def api_clear_redis_routes():
     r = get_redis()
     if not r:
         return jsonify({"error": "Redis connection failed"}), 500
-    
+
     try:
-        # Use scan_iter instead of blocking KEYS *
         keys = list(r.scan_iter("traefik/*"))
         if keys:
             r.delete(*keys)
             return jsonify({"message": f"Successfully cleared {len(keys)} Traefik entries from Redis"})
         return jsonify({"message": "No Traefik entries found in Redis"})
     except Exception as e:
-        logger.error("Error reading log file: %s", e)
-        return jsonify({"error": "Failed to read log file."}), 500
+        logger.error("Error clearing Redis routes: %s", e)
+        return jsonify({"error": "Failed to clear Redis routes."}), 500
 
 @app.route('/api/test/vps-ssh', methods=['POST'])
 @login_required
 def test_vps_ssh():
-    """Test VPS SSH connection"""
+    """Test VPS SSH connection without leaking stored SSH keys to arbitrary hosts."""
     data = request.get_json(silent=True) or {}
-    host = data.get('host') or get_setting('VPS_HOST', required=False)
-    user = data.get('user') or get_setting('VPS_SSH_USER', required=False) or 'root'
-    port = data.get('port') or get_setting('VPS_SSH_PORT', required=False) or 22
-    key = data.get('key') or get_setting('VPS_SSH_KEY', required=False)
-    
+    saved_host = (get_setting('VPS_HOST', required=False) or '').strip()
+    saved_port = int(get_setting('VPS_SSH_PORT', required=False) or 22)
+    host = (data.get('host') or saved_host or '').strip()
+    user = (data.get('user') or get_setting('VPS_SSH_USER', required=False) or 'root').strip()
+    try:
+        port = int(data.get('port') or saved_port)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid SSH port"}), 400
+
+    if not host or not _validate_host_str(host) or not (1 <= port <= 65535):
+        return jsonify({"error": "Valid host and port are required"}), 400
+
+    use_stored = (host == saved_host and port == saved_port)
+    key = data.get('key') or (get_setting('VPS_SSH_KEY', required=False) if use_stored else None)
+
     if not all([host, user, key]):
-        return jsonify({"error": "Missing required fields"}), 400
-        
+        return jsonify({"error": "Missing required fields (provide SSH key when testing a new host)"}), 400
+
     success, message = routing.VPSManager.test_connection(host, user, port, key)
-    
     if success:
         return jsonify({"message": message})
-    else:
-        return jsonify({"error": message}), 500
+    return jsonify({"error": message}), 400
 
 @app.route('/api/test/unifi', methods=['POST'])
 @login_required
 def api_test_unifi():
-    """Test UniFi connection with provided or stored credentials."""
+    """Test UniFi connection without leaking stored credentials to arbitrary hosts."""
     data = request.get_json(silent=True) or {}
-    host = data.get('host') or get_setting('UNIFI_HOST', required=False)
-    user = data.get('user') or get_setting('UNIFI_USER', required=False)
-    passw = data.get('pass') or get_setting('UNIFI_PASS', required=False)
-    
+    saved_host = (get_setting('UNIFI_HOST', required=False) or '').strip()
+    host = (data.get('host') or saved_host or '').strip()
+
+    if not host or not _validate_host_str(host):
+        return jsonify({"error": "Valid UniFi host is required"}), 400
+
+    use_stored = (host == saved_host)
+    user = data.get('user') or (get_setting('UNIFI_USER', required=False) if use_stored else None)
+    passw = data.get('pass') or (get_setting('UNIFI_PASS', required=False) if use_stored else None)
+
     if not all([host, user, passw]):
-        return jsonify({"error": "Host, Username, and Password are required"}), 400
-        
+        return jsonify({"error": "Host, Username, and Password are required (provide password when testing a new host)"}), 400
+
     base_url = f"https://{host}"
-    session = requests.Session()
-    session.verify = get_unifi_verify_ssl()
-    
+    sess = requests.Session()
+    sess.verify = get_unifi_verify_ssl()
+
     try:
-        resp = login_unifi_with_retry(session, base_url, user, passw)
+        resp = login_unifi_with_retry(sess, base_url, user, passw)
         if resp and resp.status_code == 200:
-            logout_unifi(session, base_url)
+            logout_unifi(sess, base_url)
             return jsonify({"success": True, "message": "UniFi connection successful!"})
-        else:
-            status = resp.status_code if resp else "unknown"
-            return jsonify({"error": f"Login failed (HTTP {status})"}), 400
+        status = resp.status_code if resp else "unknown"
+        return jsonify({"error": f"Login failed (HTTP {status})"}), 400
     except Exception as e:
         logger.warning("UniFi test connection failed: %s", e)
         return jsonify({"error": "Could not connect to UniFi controller."}), 400
+    finally:
+        sess.close()
 
 @app.route('/api/test/cloudflare', methods=['POST'])
 @login_required
 def api_test_cloudflare():
-    """Test Cloudflare connection with provided or stored credentials."""
+    """Test Cloudflare connection with strict Zone ID validation."""
     data = request.get_json(silent=True) or {}
-    token = data.get('token') or get_setting('CF_API_TOKEN', required=False)
-    zone_id = data.get('zone_id') or get_setting('CF_ZONE_ID', required=False)
-    
-    if not token or not zone_id:
-        return jsonify({"error": "Token and Zone ID are required"}), 400
-        
+    saved_zone = (get_setting('CF_ZONE_ID', required=False) or '').strip()
+    zone_id = (data.get('zone_id') or saved_zone or '').strip()
+
+    if not zone_id or not _CF_ZONE_ID_RE.match(zone_id):
+        return jsonify({"error": "Valid 32-character hex Zone ID is required"}), 400
+
+    use_stored = (zone_id == saved_zone)
+    token = data.get('token') or (get_setting('CF_API_TOKEN', required=False) if use_stored else None)
+    if not token:
+        return jsonify({"error": "Token and Zone ID are required (provide token when testing a new Zone ID)"}), 400
+
     try:
         headers = {
             "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
-        # Verify token and zone access by fetching zone details
         url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}"
         response = requests.get(url, headers=headers, timeout=10)
-        
+
         if response.status_code == 200:
             result = response.json()
             if result.get('success'):
                 zone_name = result.get('result', {}).get('name', 'Unknown')
                 return jsonify({"success": True, "message": f"Connection successful! Zone: {zone_name}"})
-            else:
-                errors = result.get('errors', [])
-                error_msg = errors[0].get('message') if errors else "Unknown Cloudflare error"
-                return jsonify({"error": f"Cloudflare Error: {error_msg}"}), 400
-        else:
-            return jsonify({"error": f"Connection failed: HTTP {response.status_code}"}), 400
+            errors = result.get('errors', [])
+            error_msg = errors[0].get('message') if errors else "Unknown Cloudflare error"
+            return jsonify({"error": f"Cloudflare Error: {error_msg}"}), 400
+        return jsonify({"error": f"Connection failed: HTTP {response.status_code}"}), 400
     except Exception as e:
         logger.warning("Cloudflare test connection failed: %s", e)
         return jsonify({"error": "Could not connect to Cloudflare API."}), 400
@@ -4243,35 +4207,33 @@ def handle_mqtt_command(service_id, action):
             elif action == "ROTATE":
                 rotate_service(service_id, actor="MQTT")
 
-# Initialize MQTT
+# Migrate .env settings to SQLite on startup (both Gunicorn and direct run)
+migrate_env_to_db()
+
+# Initialize MQTT and background threads unless explicitly disabled (e.g. unit tests)
 mqtt_manager.command_callback = handle_mqtt_command
-try:
-    mqtt_manager.start()
-except Exception as e:
-    logger.warning("%s", f"⚠️ Failed to start MQTT manager: {e}")
-
-# Register signal handlers for graceful shutdown
-signal.signal(signal.SIGTERM, request_shutdown)
-signal.signal(signal.SIGINT, request_shutdown)
-
-# Start background threads if running via Gunicorn/WSGI (imported module)
-# Uses gthread worker with 1 worker + 4 threads for concurrent request handling.
-# Background threads are safe here since there's only one worker process.
-if __name__ != "__main__":
+if os.environ.get("ROUTEGHOST_DISABLE_BG_TASKS") != "1":
     try:
-        start_health_check_thread()
-        start_port_rotation_thread()
+        mqtt_manager.start()
     except Exception as e:
-        logger.warning("%s", f"⚠️ Failed to start background tasks: {e}")
+        logger.warning("Failed to start MQTT manager: %s", e)
+
+    if __name__ != "__main__":
+        try:
+            start_health_check_thread()
+            start_port_rotation_thread()
+        except Exception as e:
+            logger.warning("Failed to start background tasks: %s", e)
 
 if __name__ == "__main__":
-    # Ensure environment is migrated/setup before any action
-    migrate_env_to_db()
+    # Only register raw OS signal handlers in direct CLI mode (never clobber Gunicorn's handlers)
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
 
-    # Start background threads (also handled if imported via Gunicorn above, but repeated here for direct run)
-    start_health_check_thread()
-    start_port_rotation_thread()
-    
-    logger.info("%s", f"🚀 Starting Web UI on http://{API_HOST}:{API_PORT}")
-    logger.info("%s", f"   Configure settings and services at http://{API_HOST}:{API_PORT}/settings")
+    if os.environ.get("ROUTEGHOST_DISABLE_BG_TASKS") != "1":
+        start_health_check_thread()
+        start_port_rotation_thread()
+
+    logger.info("Starting Web UI on http://%s:%s", API_HOST, API_PORT)
+    logger.info("Configure settings and services at http://%s:%s/settings", API_HOST, API_PORT)
     app.run(host=API_HOST, port=API_PORT, debug=False)

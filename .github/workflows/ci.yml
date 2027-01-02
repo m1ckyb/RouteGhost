@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ "main", "dev" ]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -17,23 +21,47 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Install linting tools
-        run: pip install ruff bandit
+      - name: Install linting and security tools
+        run: pip install ruff bandit pip-audit
       - name: Lint with ruff
         run: ruff check .
       - name: Security scan with bandit
-        run: bandit -r . -ll --exclude ./.git,./__pycache__,./venv
+        run: bandit -r . -ll --exclude ./.git,./__pycache__,./venv,./tests
+      - name: Audit Python dependencies
+        run: pip-audit -r requirements.txt
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install dependencies and pytest
+        run: pip install -r requirements.txt pytest
+      - name: Run test suite
+        env:
+          ROUTEGHOST_DISABLE_BG_TASKS: "1"
+        run: pytest -v
 
   build:
     runs-on: ubuntu-latest
+    needs: [lint, test]
     steps:
       - uses: actions/checkout@v7
       - name: Build Docker image
         run: docker build -t routeghost:test .
-      - name: Verify container starts
+      - name: Verify container health
         run: |
           docker run -d --name test -p 5001:5001 routeghost:test
-          sleep 5
-          docker ps | grep test
-          docker logs test 2>&1 | head -20
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:5001/healthz; then
+              echo ""
+              docker stop test && docker rm test
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs test
           docker stop test && docker rm test
+          exit 1

@@ -59,17 +59,18 @@
             </div>
             <div class="info-row current-url-row" style="display: {% if service.enabled and service.current_hostname %}flex{% else %}none{% endif %}">
                 <strong>Current URL:</strong> 
-                <a href="{% if service.current_hostname %}https://{{ service.current_hostname }}{% else %}#{% endif %}" target="_blank" class="url-link">
+                <a href="{% if service.current_hostname %}https://{{ service.current_hostname }}{% else %}#{% endif %}" target="_blank" rel="noopener noreferrer" class="url-link">
                     {% if service.current_hostname %}https://{{ service.current_hostname }}{% endif %}
                 </a>
             </div>
             {% if service.show_regex is not defined or service.show_regex %}
+            {% set svc_regex = ('^https:\\/\\/' ~ service.subdomain_prefix ~ ('-[a-z0-9]{8}' if service.random_suffix != 0 else '') ~ '\\.' ~ (settings.get('DOMAIN_ROOT', 'example.com') | replace('.', '\\.')) ~ '.*$') if service.current_hostname else '' %}
             <div class="info-row regex-row" style="display: {% if service.enabled and service.current_hostname %}flex{% else %}none{% endif %}">
                 <strong>Regex Pattern:</strong>
                 <code class="regex-pattern" 
-                      data-regex="{% if service.current_hostname %}^https:\/\/{{ service.subdomain_prefix }}-[a-z0-9]{8}\.{{ settings.get('DOMAIN_ROOT', 'example.com') | replace('.', '\.') }}.*${% endif %}" 
+                      data-regex="{{ svc_regex }}" 
                       title="Click to copy">
-                    {% if service.current_hostname %}^https:\/\/{{ service.subdomain_prefix }}-[a-z0-9]{8}\.{{ settings.get('DOMAIN_ROOT', 'example.com') | replace('.', '\.') }}.*${% endif %}
+                    {{ svc_regex }}
                 </code>
             </div>
             {% endif %}
@@ -146,35 +147,35 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 function turnAllOn() {
-    if (confirm('Are you sure you want to turn ON all services?')) {
-        fetch('/api/services/all/on', { 
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            }
-        })
-            .then(response => response.json())
-            .then(data => {
-                if (window.refreshStatus) window.refreshStatus();
-                window.location.reload();
-            });
-    }
+    if (!confirm('Are you sure you want to turn ON all services?')) return;
+    const btn = document.getElementById('global-toggle-btn');
+    if (btn) btn.disabled = true;
+    fetch('/api/services/all/on', {
+        method: 'POST',
+        headers: { 'X-CSRFToken': getCsrfToken() }
+    })
+        .then(parseJsonResponse)
+        .then(() => window.location.reload())
+        .catch(err => {
+            showToast('Error: ' + err.message, 'error');
+            if (btn) btn.disabled = false;
+        });
 }
 
 function turnAllOff() {
-    if (confirm('Are you sure you want to turn OFF all services?')) {
-        fetch('/api/services/all/off', { 
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            }
-        })
-            .then(response => response.json())
-            .then(data => {
-                if (window.refreshStatus) window.refreshStatus();
-                window.location.reload();
-            });
-    }
+    if (!confirm('Are you sure you want to turn OFF all services?')) return;
+    const btn = document.getElementById('global-toggle-btn');
+    if (btn) btn.disabled = true;
+    fetch('/api/services/all/off', {
+        method: 'POST',
+        headers: { 'X-CSRFToken': getCsrfToken() }
+    })
+        .then(parseJsonResponse)
+        .then(() => window.location.reload())
+        .catch(err => {
+            showToast('Error: ' + err.message, 'error');
+            if (btn) btn.disabled = false;
+        });
 }
 
 function checkHealth(event) {
@@ -182,29 +183,23 @@ function checkHealth(event) {
     const originalText = btn.textContent;
     btn.textContent = 'Checking...';
     btn.disabled = true;
-    
-    fetch('/api/health/check', { 
+
+    fetch('/api/health/check', {
         method: 'POST',
-        headers: {
-            'X-CSRFToken': getCsrfToken()
-        }
+        headers: { 'X-CSRFToken': getCsrfToken() }
     })
-        .then(response => response.json())
+        .then(parseJsonResponse)
         .then(data => {
             if (data.error) {
                 showToast('Error: ' + data.error, 'error');
             } else {
                 showToast('Health check completed', 'success');
-                
-                // data is now the result of get_status()
                 const activeServices = data.active_services || [];
                 activeServices.forEach(svc => {
                     updateServiceHealthUI(svc.id, svc.healthy, svc.status === 'ONLINE');
                 });
-                
-                // For services that are OFFLINE (not in active_services)
                 document.querySelectorAll('.service-card').forEach(card => {
-                    const id = parseInt(card.dataset.serviceId);
+                    const id = parseInt(card.dataset.serviceId, 10);
                     const isActive = activeServices.some(svc => svc.id === id);
                     if (!isActive) {
                         updateServiceHealthUI(id, true, false);
@@ -212,40 +207,43 @@ function checkHealth(event) {
                 });
             }
         })
-        .catch(err => showToast('Request failed', 'error'))
+        .catch(err => showToast('Request failed: ' + err.message, 'error'))
         .finally(() => {
             btn.textContent = originalText;
-            btn.disabled = false;
+            const fwBadge = document.getElementById('nav-firewall-status');
+            if (!fwBadge || !fwBadge.classList.contains('status-closed')) {
+                btn.disabled = false;
+            }
         });
 }
 
 function rotateAllPorts(event) {
     if (!confirm('Are you sure you want to rotate the firewall port for all services?')) return;
-    
+
     const btn = event.target;
     const originalText = btn.textContent;
     btn.textContent = 'Rotating...';
     btn.disabled = true;
-    
-    fetch('/api/firewall/rotate', { 
+
+    fetch('/api/firewall/rotate', {
         method: 'POST',
-        headers: {
-            'X-CSRFToken': getCsrfToken()
-        }
+        headers: { 'X-CSRFToken': getCsrfToken() }
     })
-        .then(response => response.json())
+        .then(parseJsonResponse)
         .then(data => {
             if (data.error) showToast('Error: ' + data.error, 'error');
             else {
                 showToast(data.message || 'Port rotated successfully', 'success');
-                // Reload to show the new port in status if applicable
                 setTimeout(() => window.location.reload(), 1000);
             }
         })
-        .catch(err => showToast('Request failed', 'error'))
+        .catch(err => showToast('Request failed: ' + err.message, 'error'))
         .finally(() => {
             btn.textContent = originalText;
-            btn.disabled = false;
+            const fwBadge = document.getElementById('nav-firewall-status');
+            if (!fwBadge || !fwBadge.classList.contains('status-closed')) {
+                btn.disabled = false;
+            }
         });
 }
 
@@ -260,9 +258,9 @@ function closeLogsModal() {
 
 function fetchLogs() {
     const logContent = document.getElementById('logContent');
-    
+
     fetch('/api/logs')
-        .then(response => response.json())
+        .then(parseJsonResponse)
         .then(data => {
             if (data.logs) {
                 logContent.textContent = data.logs;
@@ -270,8 +268,22 @@ function fetchLogs() {
             } else if (data.error) {
                 logContent.textContent = 'Error: ' + data.error;
             }
+        })
+        .catch(err => {
+            logContent.textContent = 'Failed to load logs: ' + err.message;
         });
 }
+
+window.addEventListener('click', function(event) {
+    const logsModal = document.getElementById('logsModal');
+    if (event.target === logsModal) closeLogsModal();
+});
+document.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+        closeLogsModal();
+        closeDiagnosticsModal();
+    }
+});
 </script>
 
 <style>

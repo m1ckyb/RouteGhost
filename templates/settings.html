@@ -86,10 +86,10 @@
                     </div>
                     {% endif %}
                     <div class="form-group">
-                        <label for="new_password">New Password (min 8 chars)</label>
+                        <label for="new_password">New Password (min 8 chars, upper, lower, number, symbol)</label>
                         <input type="password" id="new_password" placeholder="Enter new password" autocomplete="new-password">
                     </div>
-                    <button type="button" class="btn btn-primary" onclick="savePassword()">Save Password</button>
+                    <button type="button" class="btn btn-primary" onclick="savePassword(this)">Save Password</button>
                 </div>
             </div>
             
@@ -99,11 +99,11 @@
                     {% for cred in credentials %}
                     <li style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; padding: 0.5rem; background: var(--bg-input); border-radius: 4px;">
                         <span>🔑 Passkey added on {{ cred.created_at }}</span>
-                        <button type="button" class="btn btn-danger btn-sm" onclick="deletePasskey('{{ cred.credential_id }}')">Delete</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-credential-id="{{ cred.credential_id }}" onclick="deletePasskey(this.dataset.credentialId)">Delete</button>
                     </li>
                     {% endfor %}
                 </ul>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="addPasskey()">➕ Add New Passkey</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="addPasskey(this)">➕ Add New Passkey</button>
             </div>
 
             <div class="form-group">
@@ -111,7 +111,7 @@
                 <div class="2fa-actions">
                     {% if has_2fa %}
                         <p class="status-text">✅ 2FA is enabled</p>
-                        <button type="button" class="btn btn-danger btn-sm" onclick="disable2FA()">Disable 2FA</button>
+                        <button type="button" class="btn btn-danger btn-sm" onclick="openDisable2FAModal()">Disable 2FA</button>
                     {% else %}
                         <p class="status-text warning">⚠️ 2FA is not enabled</p>
                         <button type="button" class="btn btn-primary btn-sm" onclick="setup2FA()">Setup 2FA</button>
@@ -159,7 +159,7 @@
         </div>
         
         {% if session.get('new_api_key') %}
-        <div class="alert alert-success">
+        <div class="alert alert-success alert-persistent">
             <h4>⚠️ New API Key Created</h4>
             <p><strong>Save this key now - it will not be shown again!</strong></p>
             <div class="api-key-display">
@@ -254,7 +254,7 @@
 
             <div class="form-group">
                 <label for="DISCORD_WEBHOOK_URL">Discord Webhook URL <span class="tooltip-icon" data-tooltip="Leave empty to keep existing or disable notifications">ℹ️</span></label>
-                <input type="url" id="DISCORD_WEBHOOK_URL" name="DISCORD_WEBHOOK_URL" 
+                <input type="password" id="DISCORD_WEBHOOK_URL" name="DISCORD_WEBHOOK_URL" 
                        value=""
                        placeholder="{{ '•••••••• (configured — leave blank to keep)' if 'DISCORD_WEBHOOK_URL' in configured_secrets else 'https://discord.com/api/webhooks/...' }}" autocomplete="off">
                 <div style="margin-top: 0.5rem;">
@@ -397,7 +397,7 @@
                 </div>
                 <div class="form-group" style="grid-column: span 2;">
                     <label for="VPS_SSH_KEY">SSH Private Key (OpenSSH Format)</label>
-                    <textarea id="VPS_SSH_KEY" name="VPS_SSH_KEY" rows="5" placeholder="{{ '•••••••• (SSH key configured — leave blank to keep)' if 'VPS_SSH_KEY' in configured_secrets else 'Paste OpenSSH private key' }}" style="width: 100%; font-family: monospace; background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 4px;"></textarea>
+                    <textarea id="VPS_SSH_KEY" name="VPS_SSH_KEY" rows="5" autocomplete="off" spellcheck="false" placeholder="{{ '•••••••• (SSH key configured — leave blank to keep)' if 'VPS_SSH_KEY' in configured_secrets else 'Paste OpenSSH private key' }}" style="width: 100%; font-family: monospace; background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 4px;"></textarea>
                 </div>
                 <div class="form-group">
                      <button type="button" class="btn btn-secondary" onclick="testVpsSsh(event)">🔑 Test SSH Connection</button>
@@ -621,7 +621,29 @@
             <button type="button" onclick="hideDeleteConfirm()" class="btn btn-secondary">Cancel</button>
             <form id="delete-form" method="POST" style="display: inline;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
-                <p>Are you sure you want to delete the API key <strong id="delete-key-name"></strong>?</p>
+                <button type="submit" class="btn btn-danger">Delete</button>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- Disable 2FA Confirmation Modal -->
+<div id="disable-2fa-modal" class="modal" style="display: none;">
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3>Disable Two-Factor Authentication</h3>
+            <span class="modal-close" onclick="closeDisable2FAModal()">&times;</span>
+        </div>
+        <div class="modal-body">
+            <p class="warning-text">Enter your current account password to disable 2FA.</p>
+            <div class="form-group">
+                <label for="disable_2fa_password">Current Password</label>
+                <input type="password" id="disable_2fa_password" autocomplete="current-password" placeholder="Enter your current password">
+            </div>
+            <div class="modal-buttons">
+                <button type="button" onclick="closeDisable2FAModal()" class="btn btn-secondary">Cancel</button>
+                <button type="button" id="confirm-disable-2fa-btn" onclick="disable2FA()" class="btn btn-danger">Disable 2FA</button>
+            </div>
         </div>
     </div>
 </div>
@@ -670,7 +692,7 @@ function togglePasswordForm() {
     form.style.display = form.style.display === 'none' ? 'block' : 'none';
 }
 
-async function savePassword() {
+async function savePassword(btn) {
     const password = document.getElementById('new_password').value;
     const currentInput = document.getElementById('current_password');
     const currentPassword = currentInput ? currentInput.value : '';
@@ -678,11 +700,12 @@ async function savePassword() {
         showToast('Current password is required', 'warning');
         return;
     }
-    if (password.length < 8) {
-        showToast('Password must be at least 8 characters long', 'warning');
+    if (password.length < 8 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password) || !/[!@#$%^&*(),.?":{}|<>]/.test(password)) {
+        showToast('Password must be 8+ chars with uppercase, lowercase, number, and special character', 'warning');
         return;
     }
-    
+
+    if (btn) btn.disabled = true;
     try {
         const payload = {new_password: password};
         if (currentInput) {
@@ -696,33 +719,36 @@ async function savePassword() {
             },
             body: JSON.stringify(payload)
         });
-        
-        const data = await response.json();
+
+        const data = await parseJsonResponse(response);
         if (response.ok) {
             showToast('Password updated successfully', 'success');
             location.reload();
         } else {
-            showToast('Error: ' + data.error, 'error');
+            showToast('Error: ' + (data.error || 'Failed to update password'), 'error');
         }
     } catch (e) {
         showToast('Error updating password: ' + e.message, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
-async function addPasskey() {
+async function addPasskey(btn) {
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+        showToast('Passkeys require HTTPS or localhost in a supported browser.', 'error');
+        return;
+    }
+    if (btn) btn.disabled = true;
     try {
-        // 1. Get options
         const optionsResponse = await fetch('/auth/passkey/add/begin', {
             method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            }
+            headers: { 'X-CSRFToken': getCsrfToken() }
         });
-        
-        if (!optionsResponse.ok) throw new Error('Failed to start registration');
-        const options = await optionsResponse.json();
-        
-        // 2. Convert buffers
+
+        const options = await parseJsonResponse(optionsResponse);
+        if (!optionsResponse.ok) throw new Error(options.error || 'Failed to start registration');
+
         options.challenge = base64ToArrayBuffer(options.challenge);
         options.user.id = base64ToArrayBuffer(options.user.id);
         if (options.excludeCredentials) {
@@ -731,13 +757,8 @@ async function addPasskey() {
                 id: base64ToArrayBuffer(c.id)
             }));
         }
-        
-        // 3. Create credential
-        const credential = await navigator.credentials.create({
-            publicKey: options
-        });
-        
-        // 4. Prepare response
+
+        const credential = await navigator.credentials.create({ publicKey: options });
         const credentialData = {
             id: credential.id,
             rawId: arrayBufferToBase64(credential.rawId),
@@ -747,8 +768,7 @@ async function addPasskey() {
             },
             type: credential.type
         };
-        
-        // 5. Send to server
+
         const verifyResponse = await fetch('/auth/passkey/add/complete', {
             method: 'POST',
             headers: {
@@ -757,36 +777,36 @@ async function addPasskey() {
             },
             body: JSON.stringify({credential: credentialData})
         });
-        
-        const result = await verifyResponse.json();
+
+        const result = await parseJsonResponse(verifyResponse);
         if (verifyResponse.ok) {
             showToast('Passkey added successfully!', 'success');
             location.reload();
         } else {
-            showToast('Error: ' + result.error, 'error');
+            showToast('Error: ' + (result.error || 'Failed to verify passkey'), 'error');
         }
     } catch (e) {
         console.error(e);
         showToast('Failed to add passkey: ' + e.message, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
 async function deletePasskey(credentialId) {
     if (!confirm('Are you sure you want to delete this passkey?')) return;
-    
+
     try {
-        const response = await fetch(`/auth/passkey/delete/${credentialId}`, {
+        const response = await fetch(`/auth/passkey/delete/${encodeURIComponent(credentialId)}`, {
             method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            }
+            headers: { 'X-CSRFToken': getCsrfToken() }
         });
-        
+
+        const data = await parseJsonResponse(response);
         if (response.ok) {
             showToast('Passkey deleted successfully', 'success');
             location.reload();
         } else {
-            const data = await response.json();
             showToast('Error: ' + (data.error || 'Failed to delete passkey'), 'error');
         }
     } catch (e) {
@@ -796,20 +816,18 @@ async function deletePasskey(credentialId) {
 
 async function setup2FA() {
     try {
-        const response = await fetch('/auth/2fa/setup/begin', { 
+        const response = await fetch('/auth/2fa/setup/begin', {
             method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            }
+            headers: { 'X-CSRFToken': getCsrfToken() }
         });
-        const data = await response.json();
-        
+        const data = await parseJsonResponse(response);
+
         if (response.ok) {
             document.getElementById('qr-code-img').src = data.qr_code;
             document.getElementById('totp-secret-display').textContent = data.secret;
             document.getElementById('2fa-setup').style.display = 'block';
         } else {
-            showToast('Error: ' + data.error, 'error');
+            showToast('Error: ' + (data.error || 'Failed to start 2FA setup'), 'error');
         }
     } catch (e) {
         showToast('Failed to start 2FA setup: ' + e.message, 'error');
@@ -818,19 +836,13 @@ async function setup2FA() {
 
 function copyTotpSecret() {
     const secret = document.getElementById('totp-secret-display').textContent;
-    if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(secret).then(() => {
-            showToast('Secret copied to clipboard!', 'success');
-        });
-    } else {
-        prompt("Copy this code:", secret);
-    }
+    copyToClipboard(secret, 'Secret copied to clipboard!');
 }
 
 async function verifySetup2FA() {
-    const code = document.getElementById('setup_totp_code').value;
+    const code = document.getElementById('setup_totp_code').value.trim();
     if (!code) return;
-    
+
     try {
         const response = await fetch('/auth/2fa/setup/complete', {
             method: 'POST',
@@ -840,58 +852,85 @@ async function verifySetup2FA() {
             },
             body: JSON.stringify({code: code})
         });
-        
-        const data = await response.json();
+
+        const data = await parseJsonResponse(response);
         if (response.ok) {
             showToast('2FA Enabled Successfully!', 'success');
             location.reload();
         } else {
-            showToast('Verification failed: ' + data.error, 'error');
+            showToast('Verification failed: ' + (data.error || 'Invalid code'), 'error');
         }
     } catch (e) {
         showToast('Error: ' + e.message, 'error');
     }
 }
 
+function openDisable2FAModal() {
+    const input = document.getElementById('disable_2fa_password');
+    if (input) input.value = '';
+    document.getElementById('disable-2fa-modal').style.display = 'flex';
+    if (input) input.focus();
+}
+
+function closeDisable2FAModal() {
+    document.getElementById('disable-2fa-modal').style.display = 'none';
+}
+
 async function disable2FA() {
-    if (!confirm('Are you sure you want to disable 2FA? This will reduce your account security.')) return;
-    
+    const passwordInput = document.getElementById('disable_2fa_password');
+    const password = passwordInput ? passwordInput.value : '';
+    if (!password) {
+        showToast('Current password is required to disable 2FA', 'warning');
+        return;
+    }
+
+    const btn = document.getElementById('confirm-disable-2fa-btn');
+    if (btn) btn.disabled = true;
     try {
-        const response = await fetch('/auth/2fa/disable', { 
+        const response = await fetch('/auth/2fa/disable', {
             method: 'POST',
             headers: {
+                'Content-Type': 'application/json',
                 'X-CSRFToken': getCsrfToken()
-            }
+            },
+            body: JSON.stringify({ password: password })
         });
+        const data = await parseJsonResponse(response);
         if (response.ok) {
+            showToast('2FA disabled successfully', 'success');
             location.reload();
+        } else {
+            showToast('Error: ' + (data.error || 'Failed to disable 2FA'), 'error');
         }
     } catch (e) {
         showToast('Error: ' + e.message, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
 async function generateRecoveryCodes() {
     if (!confirm('Generating new codes will invalidate any existing recovery codes. Continue?')) return;
-    
+
     try {
-        const response = await fetch('/auth/2fa/recovery-codes/generate', { 
+        const response = await fetch('/auth/2fa/recovery-codes/generate', {
             method: 'POST',
-            headers: {
-                'X-CSRFToken': getCsrfToken()
-            }
+            headers: { 'X-CSRFToken': getCsrfToken() }
         });
-        const data = await response.json();
-        
-        if (response.ok) {
+        const data = await parseJsonResponse(response);
+
+        if (response.ok && Array.isArray(data.codes)) {
             const list = document.getElementById('codes-list');
-            list.innerHTML = '';
+            list.textContent = '';
             data.codes.forEach(code => {
                 const el = document.createElement('div');
                 el.textContent = code;
                 list.appendChild(el);
             });
             document.getElementById('recovery-codes-display').style.display = 'block';
+            showToast('Recovery codes generated. Save them safely!', 'success');
+        } else {
+            showToast('Error: ' + (data.error || 'Failed to generate recovery codes'), 'error');
         }
     } catch (e) {
         showToast('Error: ' + e.message, 'error');
@@ -1240,45 +1279,49 @@ async function testVpsSsh(event) {
     }
 }
 
+const ALLOWED_SETTINGS_TABS = new Set([
+    'tab-general', 'tab-security', 'tab-monitoring', 'tab-infrastructure', 'tab-integrations', 'tab-system'
+]);
+
 function openTab(evt, tabName) {
-    // Hide all tab content
+    const safeTab = ALLOWED_SETTINGS_TABS.has(tabName) ? tabName : 'tab-security';
     const tabContents = document.getElementsByClassName("tab-content");
     for (let i = 0; i < tabContents.length; i++) {
         tabContents[i].style.display = "none";
     }
 
-    // Remove active class from all buttons
     const tabBtns = document.getElementsByClassName("tab-btn");
     for (let i = 0; i < tabBtns.length; i++) {
         tabBtns[i].classList.remove("active");
     }
 
-    // Show current tab and activate button
-    document.getElementById(tabName).style.display = "block";
-    if (evt) {
+    const targetEl = document.getElementById(safeTab);
+    if (targetEl) targetEl.style.display = "block";
+    if (evt && evt.currentTarget) {
         evt.currentTarget.classList.add("active");
     } else {
-        // Find button for this tab if called programmatically
-        const btn = document.querySelector(`.tab-btn[onclick*="${tabName}"]`);
-        if (btn) btn.classList.add("active");
+        for (let i = 0; i < tabBtns.length; i++) {
+            const attr = tabBtns[i].getAttribute('onclick') || '';
+            if (attr.includes(`'${safeTab}'`)) {
+                tabBtns[i].classList.add("active");
+                break;
+            }
+        }
     }
-    
-    // Save state
-    localStorage.setItem('activeSettingsTab', tabName);
+
+    localStorage.setItem('activeSettingsTab', safeTab);
 }
 
-// Initialize tabs
+// Initialize tabs, Enter-key guards, and hidden-tab validation fallback
 document.addEventListener('DOMContentLoaded', function() {
-    const activeTab = localStorage.getItem('activeSettingsTab') || 'tab-security';
-    openTab(null, activeTab);
-    
-    // Initialize Dark Mode Toggle
+    const storedTab = localStorage.getItem('activeSettingsTab') || 'tab-security';
+    openTab(null, storedTab);
+
     const darkModeToggle = document.getElementById('dark_mode_toggle');
     if (darkModeToggle) {
         darkModeToggle.checked = document.documentElement.classList.contains('dark-mode');
     }
 
-    // Link MQTT toggle to hidden select
     const mqttToggle = document.getElementById('mqtt-toggle');
     if (mqttToggle) {
         const mqttEnabledSelect = document.getElementById('MQTT_ENABLED');
@@ -1287,32 +1330,49 @@ document.addEventListener('DOMContentLoaded', function() {
             mqttEnabledSelect.dispatchEvent(new Event('change'));
         });
     }
+
+    // Prevent Enter key inside AJAX Security tab inputs from submitting the outer settings form
+    const enterHandlers = {
+        'current_password': () => savePassword(),
+        'new_password': () => savePassword(),
+        'setup_totp_code': () => verifySetup2FA(),
+        'api-key-name': () => createApiKey(),
+        'disable_2fa_password': () => disable2FA(),
+    };
+    Object.entries(enterHandlers).forEach(([id, handler]) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handler();
+                }
+            });
+        }
+    });
+
+    // If an invalid input lives in a hidden tab, switch to that tab so browser validation is visible
+    const settingsForm = document.querySelector('.settings-form');
+    if (settingsForm) {
+        settingsForm.addEventListener('invalid', (e) => {
+            const tab = e.target.closest('.tab-content');
+            if (tab && tab.id && tab.style.display === 'none') {
+                openTab(null, tab.id);
+            }
+        }, true);
+    }
 });
 
 function copyApiKey() {
     const keyElement = document.getElementById('new-api-key');
-    const statusElement = document.getElementById('copy-status');
-    const text = keyElement.textContent;
-    
-    navigator.clipboard.writeText(text).then(() => {
-        statusElement.textContent = '✓ Copied!';
-        statusElement.className = 'copy-status success';
-        setTimeout(() => {
-            statusElement.textContent = '';
-            statusElement.className = 'copy-status';
-        }, 2000);
-    }).catch(err => {
-        console.error('Failed to copy:', err);
-        statusElement.textContent = '✗ Failed to copy';
-        statusElement.className = 'copy-status error';
-    });
+    if (keyElement) copyToClipboard(keyElement.textContent, 'API key copied to clipboard!');
 }
 
 function showDeleteConfirm(keyId, keyName) {
     const modal = document.getElementById('delete-modal');
     const nameElement = document.getElementById('delete-key-name');
     const form = document.getElementById('delete-form');
-    
+
     nameElement.textContent = keyName;
     form.action = `/api-keys/${keyId}/delete`;
     modal.style.display = 'flex';
@@ -1328,19 +1388,18 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         hideDeleteConfirm();
         hideApiEndpointsModal();
+        closeDisable2FAModal();
     }
 });
 
 // Close modal on outside click
 window.addEventListener('click', (e) => {
     const deleteModal = document.getElementById('delete-modal');
-    if (e.target == deleteModal) {
-        hideDeleteConfirm();
-    }
+    if (e.target === deleteModal) hideDeleteConfirm();
     const endpointsModal = document.getElementById('api-endpoints-modal');
-    if (e.target == endpointsModal) {
-        hideApiEndpointsModal();
-    }
+    if (e.target === endpointsModal) hideApiEndpointsModal();
+    const disable2FAModal = document.getElementById('disable-2fa-modal');
+    if (e.target === disable2FAModal) closeDisable2FAModal();
 });
 
 function showApiEndpointsModal() {
@@ -1354,7 +1413,7 @@ function hideApiEndpointsModal() {
 async function createApiKey() {
     const nameInput = document.getElementById('api-key-name');
     const name = nameInput.value || 'API Key';
-    
+
     try {
         const response = await fetch('/api-keys/create', {
             method: 'POST',
@@ -1364,14 +1423,14 @@ async function createApiKey() {
             },
             body: JSON.stringify({name: name})
         });
-        
-        const data = await response.json();
+
+        const data = await parseJsonResponse(response);
         if (response.ok) {
             document.getElementById('generated-api-key').textContent = data.api_key;
             document.getElementById('new-key-modal').style.display = 'flex';
-            nameInput.value = ''; // Clear input
+            nameInput.value = '';
         } else {
-            showToast('Error: ' + data.error, 'error');
+            showToast('Error: ' + (data.error || 'Failed to create API key'), 'error');
         }
     } catch (e) {
         showToast('Error: ' + e.message, 'error');
@@ -1380,26 +1439,12 @@ async function createApiKey() {
 
 function closeNewKeyModal() {
     document.getElementById('new-key-modal').style.display = 'none';
-    window.location.reload(); // Reload to show in list
+    window.location.reload();
 }
 
 function copyGeneratedKey() {
     const keyElement = document.getElementById('generated-api-key');
-    const statusElement = document.getElementById('gen-copy-status');
-    const text = keyElement.textContent;
-    
-    navigator.clipboard.writeText(text).then(() => {
-        statusElement.textContent = '✓ Copied!';
-        statusElement.className = 'copy-status success';
-        setTimeout(() => {
-            statusElement.textContent = '';
-            statusElement.className = 'copy-status';
-        }, 2000);
-    }).catch(err => {
-        console.error('Failed to copy:', err);
-        statusElement.textContent = '✗ Failed to copy';
-        statusElement.className = 'copy-status error';
-    });
+    if (keyElement) copyToClipboard(keyElement.textContent, 'API key copied to clipboard!');
 }
 </script>
 
@@ -1608,6 +1653,12 @@ function copyGeneratedKey() {
     grid-template-columns: repeat(2, 1fr);
     gap: 1.5rem;
     margin-bottom: 2rem;
+}
+
+@media (max-width: 768px) {
+    .settings-grid-2-col {
+        grid-template-columns: 1fr;
+    }
 }
 
 .heading-with-switch {

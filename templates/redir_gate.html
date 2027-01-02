@@ -125,7 +125,7 @@
             {% endif %}
             <form method="POST" action="{{ url_for('redirects.handle_redirect', slug=slug) }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <input type="password" name="passcode" class="gate-input" placeholder="PIN or Password" autocomplete="off" autofocus required>
+                <input type="password" name="passcode" class="gate-input" placeholder="PIN or Password" autocomplete="one-time-code" data-1p-ignore data-lpignore="true" maxlength="256" autofocus required>
                 <button type="submit" class="gate-btn">Unlock &amp; Continue</button>
             </form>
         {% endif %}

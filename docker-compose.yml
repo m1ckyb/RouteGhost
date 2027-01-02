@@ -1,21 +1,27 @@
 services:
   routeghost:
-    image: ghcr.io/m1ckyb/routeghost:0.4.2
+    image: ghcr.io/m1ckyb/routeghost:2027.1.0
     environment:
       - PUID=1000
       - PGID=1000
       - TZ=UTC
+    cap_drop:
+      - ALL
     cap_add:
-      - NET_ADMIN
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    # Note: WireGuard Ghost Mode requires a dedicated WireGuard sidecar or NET_ADMIN capability.
     # Volume for persistent database storage
     volumes:
       - routeghost_data:/app/data
-    # Expose the port for the web UI and API
+    # Expose the port for the web UI and API (bind 127.0.0.1 behind a reverse proxy in production)
     ports:
       - "5001:5001"
-    # Use host networking so the script can access a local Redis instance easily.
-    # If Redis is on a different server, you can remove this line.
-    pull_policy: always
     restart: unless-stopped
 
 volumes:

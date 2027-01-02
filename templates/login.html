@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Login - RouteGhost</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=1.1">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>👻</text></svg>">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ version }}">
     <script>
         // Immediately try to apply the theme to prevent FOUC
         (function() {
@@ -79,7 +80,7 @@
             
             {% if is_setup %}
             {% if not setup_expired %}
-            <button type="button" class="btn btn-primary btn-block" onclick="registerPasskey()">
+            <button type="button" id="btn-register" class="btn btn-primary btn-block" onclick="registerPasskey()">
                 🔑 Create Account with Passkey
             </button>
             {% endif %}
@@ -93,6 +94,9 @@
             <button type="button" id="btn-totp" class="btn btn-primary btn-block" onclick="verify2FA()" style="display: none;">
                 🔐 Verify Code
             </button>
+            <button type="button" id="btn-totp-back" class="btn btn-secondary btn-block" onclick="cancel2FA()" style="display: none; margin-top: 0.5rem;">
+                ← Back to Sign In
+            </button>
             {% endif %}
         </div>
         
@@ -103,11 +107,13 @@
     </div>
     
     <div id="toast-container"></div>
-    <script src="{{ url_for('static', filename='js/main.js') }}?v=1.3"></script>
+    <script src="{{ url_for('static', filename='js/main.js') }}?v={{ version }}"></script>
     
     <script>
         const isSetup = {{ 'true' if is_setup else 'false' }};
+        const setupExpired = {{ 'true' if setup_expired else 'false' }};
         let currentAuthMode = 'passkey';
+        let authInFlight = false;
         
         // Helper to convert ArrayBuffer to Base64URL (URL-safe)
         function arrayBufferToBase64(buffer) {
@@ -139,18 +145,19 @@
         
         function switchAuth(mode) {
             currentAuthMode = mode;
-            
-            // Update tabs
+
             document.querySelectorAll('.auth-tab').forEach(t => t.classList.remove('active'));
             document.getElementById('tab-' + mode).classList.add('active');
-            
-            // Update inputs and buttons
+
+            document.getElementById('totp-group').style.display = 'none';
+            document.getElementById('btn-totp').style.display = 'none';
+            const backBtn = document.getElementById('btn-totp-back');
+            if (backBtn) backBtn.style.display = 'none';
+
             if (mode === 'password') {
                 document.getElementById('password-group').style.display = 'block';
                 document.getElementById('btn-password').style.display = 'block';
                 document.getElementById('btn-passkey').style.display = 'none';
-                document.getElementById('totp-group').style.display = 'none';
-                document.getElementById('btn-totp').style.display = 'none';
             } else {
                 document.getElementById('password-group').style.display = 'none';
                 document.getElementById('btn-password').style.display = 'none';
@@ -158,17 +165,32 @@
             }
         }
 
+        function cancel2FA() {
+            document.getElementById('username').parentElement.style.display = 'block';
+            document.getElementById('tab-passkey').parentElement.style.display = 'flex';
+            document.getElementById('totp_code').value = '';
+            switchAuth('password');
+        }
+
         // Register a new passkey
         async function registerPasskey() {
+            if (authInFlight || setupExpired) return;
+            if (!window.PublicKeyCredential || !navigator.credentials) {
+                showToast('Passkeys require HTTPS or localhost in a supported browser.', 'error');
+                return;
+            }
             const username = document.getElementById('username').value.trim();
-            
+
             if (!username) {
                 showToast('Please enter a username', 'warning');
                 return;
             }
-            
+
+            const btn = document.getElementById('btn-register');
+            authInFlight = true;
+            if (btn) btn.disabled = true;
+
             try {
-                // Request registration options from server
                 const optionsResponse = await fetch('/auth/register/begin', {
                     method: 'POST',
                     headers: {
@@ -177,25 +199,17 @@
                     },
                     body: JSON.stringify({username: username})
                 });
-                
+
+                const options = await parseJsonResponse(optionsResponse);
                 if (!optionsResponse.ok) {
-                    const error = await optionsResponse.json();
-                    showToast('Error: ' + (error.error || 'Failed to start registration'), 'error');
+                    showToast('Error: ' + (options.error || 'Failed to start registration'), 'error');
                     return;
                 }
-                
-                const options = await optionsResponse.json();
-                
-                // Convert challenge from base64
+
                 options.challenge = base64ToArrayBuffer(options.challenge);
                 options.user.id = base64ToArrayBuffer(options.user.id);
-                
-                // Create credential
-                const credential = await navigator.credentials.create({
-                    publicKey: options
-                });
-                
-                // Prepare credential for server
+
+                const credential = await navigator.credentials.create({ publicKey: options });
                 const credentialData = {
                     id: credential.id,
                     rawId: arrayBufferToBase64(credential.rawId),
@@ -205,46 +219,52 @@
                     },
                     type: credential.type
                 };
-                
-                // Send to server
+
                 const verifyResponse = await fetch('/auth/register/complete', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                         'X-CSRFToken': getCsrfToken()
                     },
-                    body: JSON.stringify({
-                        username: username,
-                        credential: credentialData
-                    })
+                    body: JSON.stringify({ username: username, credential: credentialData })
                 });
-                
+
+                const verifyData = await parseJsonResponse(verifyResponse);
                 if (!verifyResponse.ok) {
-                    const error = await verifyResponse.json();
-                    showToast('Error: ' + (error.error || 'Registration failed'), 'error');
+                    showToast('Error: ' + (verifyData.error || 'Registration failed'), 'error');
                     return;
                 }
-                
+
                 showToast('Account created successfully! Redirecting...', 'success');
-                window.location.href = '/';
-                
+                setTimeout(() => { window.location.href = '/'; }, 400);
             } catch (error) {
                 console.error('Registration error:', error);
                 showToast('Failed to register passkey: ' + error.message, 'error');
+            } finally {
+                authInFlight = false;
+                if (btn) btn.disabled = false;
             }
         }
-        
+
         // Authenticate with existing passkey
         async function authenticatePasskey() {
+            if (authInFlight) return;
+            if (!window.PublicKeyCredential || !navigator.credentials) {
+                showToast('Passkeys require HTTPS or localhost in a supported browser.', 'error');
+                return;
+            }
             const username = document.getElementById('username').value.trim();
-            
+
             if (!username) {
                 showToast('Please enter a username', 'warning');
                 return;
             }
-            
+
+            const btn = document.getElementById('btn-passkey');
+            authInFlight = true;
+            if (btn) btn.disabled = true;
+
             try {
-                // Request authentication options from server
                 const optionsResponse = await fetch('/auth/login/begin', {
                     method: 'POST',
                     headers: {
@@ -253,16 +273,13 @@
                     },
                     body: JSON.stringify({username: username})
                 });
-                
+
+                const options = await parseJsonResponse(optionsResponse);
                 if (!optionsResponse.ok) {
-                    const error = await optionsResponse.json();
-                    showToast('Error: ' + (error.error || 'Failed to start authentication'), 'error');
+                    showToast('Error: ' + (options.error || 'Failed to start authentication'), 'error');
                     return;
                 }
-                
-                const options = await optionsResponse.json();
-                
-                // Convert challenge and credential IDs from base64
+
                 options.challenge = base64ToArrayBuffer(options.challenge);
                 if (options.allowCredentials) {
                     options.allowCredentials = options.allowCredentials.map(cred => ({
@@ -270,13 +287,8 @@
                         id: base64ToArrayBuffer(cred.id)
                     }));
                 }
-                
-                // Get credential
-                const credential = await navigator.credentials.get({
-                    publicKey: options
-                });
-                
-                // Prepare credential for server
+
+                const credential = await navigator.credentials.get({ publicKey: options });
                 const credentialData = {
                     id: credential.id,
                     rawId: arrayBufferToBase64(credential.rawId),
@@ -288,44 +300,47 @@
                     },
                     type: credential.type
                 };
-                
-                // Send to server
+
                 const verifyResponse = await fetch('/auth/login/complete', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                         'X-CSRFToken': getCsrfToken()
                     },
-                    body: JSON.stringify({
-                        username: username,
-                        credential: credentialData
-                    })
+                    body: JSON.stringify({ username: username, credential: credentialData })
                 });
-                
+
+                const verifyData = await parseJsonResponse(verifyResponse);
                 if (!verifyResponse.ok) {
-                    const error = await verifyResponse.json();
-                    showToast('Error: ' + (error.error || 'Authentication failed'), 'error');
+                    showToast('Error: ' + (verifyData.error || 'Authentication failed'), 'error');
                     return;
                 }
-                
+
                 window.location.href = '/';
-                
             } catch (error) {
                 console.error('Authentication error:', error);
                 showToast('Failed to authenticate: ' + error.message, 'error');
+            } finally {
+                authInFlight = false;
+                if (btn) btn.disabled = false;
             }
         }
-        
+
         // Authenticate with password
         async function authenticatePassword() {
+            if (authInFlight) return;
             const username = document.getElementById('username').value.trim();
             const password = document.getElementById('password').value;
-            
+
             if (!username || !password) {
                 showToast('Please enter username and password', 'warning');
                 return;
             }
-            
+
+            const btn = document.getElementById('btn-password');
+            authInFlight = true;
+            if (btn) btn.disabled = true;
+
             try {
                 const response = await fetch('/auth/login/password', {
                     method: 'POST',
@@ -333,50 +348,55 @@
                         'Content-Type': 'application/json',
                         'X-CSRFToken': getCsrfToken()
                     },
-                    body: JSON.stringify({
-                        username: username,
-                        password: password
-                    })
+                    body: JSON.stringify({ username: username, password: password })
                 });
-                
-                const data = await response.json();
-                
+
+                const data = await parseJsonResponse(response);
                 if (!response.ok) {
                     showToast(data.error || 'Authentication failed', 'error');
                     return;
                 }
-                
+
                 if (data.success) {
                     if (data.setup_2fa) {
                         showToast("Login successful. Please set up 2FA in Settings.", 'success');
-                        window.location.href = '/settings';
+                        setTimeout(() => { window.location.href = '/settings'; }, 400);
                     } else {
                         window.location.href = '/';
                     }
                 } else if (data.require_2fa) {
-                    // Switch to 2FA input
                     show2FAInput();
                 }
             } catch (error) {
                 console.error('Login error:', error);
                 showToast('Failed to login: ' + error.message, 'error');
+            } finally {
+                authInFlight = false;
+                if (btn) btn.disabled = false;
             }
         }
-        
+
         function show2FAInput() {
             document.getElementById('username').parentElement.style.display = 'none';
             document.getElementById('password-group').style.display = 'none';
             document.getElementById('btn-password').style.display = 'none';
             document.getElementById('tab-passkey').parentElement.style.display = 'none';
-            
+
             document.getElementById('totp-group').style.display = 'block';
             document.getElementById('btn-totp').style.display = 'block';
+            const backBtn = document.getElementById('btn-totp-back');
+            if (backBtn) backBtn.style.display = 'block';
             document.getElementById('totp_code').focus();
         }
 
         async function verify2FA() {
+            if (authInFlight) return;
             const code = document.getElementById('totp_code').value.trim();
             if (!code) return;
+
+            const btn = document.getElementById('btn-totp');
+            authInFlight = true;
+            if (btn) btn.disabled = true;
 
             try {
                 const response = await fetch('/auth/login/2fa', {
@@ -387,28 +407,31 @@
                     },
                     body: JSON.stringify({ code: code })
                 });
-                
-                const data = await response.json();
-                
+
+                const data = await parseJsonResponse(response);
                 if (!response.ok) {
                     showToast(data.error || 'Verification failed', 'error');
                     return;
                 }
-                
+
                 if (data.success) {
                     window.location.href = '/';
                 }
             } catch (error) {
                 console.error('2FA error:', error);
                 showToast('Failed to verify code', 'error');
+            } finally {
+                authInFlight = false;
+                if (btn) btn.disabled = false;
             }
         }
 
-        // Allow Enter key to trigger login/register
-        document.getElementById('username').addEventListener('keypress', function(e) {
+        // Allow Enter key to trigger login/register (using keydown instead of deprecated keypress)
+        document.getElementById('username').addEventListener('keydown', function(e) {
             if (e.key === 'Enter') {
+                e.preventDefault();
                 if (isSetup) {
-                    registerPasskey();
+                    if (!setupExpired) registerPasskey();
                 } else {
                     if (currentAuthMode === 'password') {
                         document.getElementById('password').focus();
@@ -418,15 +441,17 @@
                 }
             }
         });
-        
-        document.getElementById('password').addEventListener('keypress', function(e) {
+
+        document.getElementById('password').addEventListener('keydown', function(e) {
             if (e.key === 'Enter') {
+                e.preventDefault();
                 authenticatePassword();
             }
         });
 
-        document.getElementById('totp_code').addEventListener('keypress', function(e) {
+        document.getElementById('totp_code').addEventListener('keydown', function(e) {
             if (e.key === 'Enter') {
+                e.preventDefault();
                 verify2FA();
             }
         });

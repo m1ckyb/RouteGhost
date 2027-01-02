@@ -1,6 +1,23 @@
-// Helper to get CSRF token
+// Helper to get CSRF token safely
 function getCsrfToken() {
-    return document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? meta.getAttribute('content') || '' : '';
+}
+
+// Shared JSON API fetch helper that handles CSRF expiry and session timeouts cleanly
+async function parseJsonResponse(response) {
+    const contentType = response.headers.get('content-type') || '';
+    if (response.status === 401 && !window.location.pathname.startsWith('/login')) {
+        window.location.href = '/login';
+        throw new Error('Session expired. Redirecting to login...');
+    }
+    if (!contentType.includes('application/json')) {
+        if (response.status === 400) {
+            throw new Error('Session or CSRF token expired. Please refresh the page and try again.');
+        }
+        throw new Error(`Unexpected server response (HTTP ${response.status})`);
+    }
+    return response.json();
 }
 
 // Shared toast notification helper
@@ -48,13 +65,20 @@ function updateServiceCard(card, data, enabled) {
         badge.textContent = 'OFFLINE';
     }
 
-    // Update URL Row
+    // Update URL Row (validate http/https protocol before assigning href)
     const urlRow = card.querySelector('.current-url-row');
     const urlLink = card.querySelector('.url-link');
     if (enabled && data.url) {
-        urlLink.href = data.url;
-        urlLink.textContent = data.url;
-        urlRow.style.display = 'flex';
+        try {
+            const parsedUrl = new URL(data.url);
+            if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+                urlLink.href = parsedUrl.href;
+                urlLink.textContent = parsedUrl.href;
+                urlRow.style.display = 'flex';
+            }
+        } catch (e) {
+            urlRow.style.display = 'none';
+        }
     } else {
         urlRow.style.display = 'none';
     }
@@ -119,7 +143,7 @@ async function toggleService(serviceId, enable, event) {
             }
         });
         
-        const data = await response.json();
+        const data = await parseJsonResponse(response);
         
         if (response.ok) {
             showToast(data.message, 'success');
@@ -216,24 +240,23 @@ async function diagnoseService(serviceId, event) {
             method: 'GET'
         });
         
-        const data = await response.json();
+        const data = await parseJsonResponse(response);
         
         if (response.ok) {
             showDiagnosticsModal(data);
         } else {
             showToast('Error: ' + (data.error || 'Unknown error occurred'), 'error');
         }
-        
-        btn.disabled = false;
-        btn.textContent = originalText;
     } catch (error) {
         showToast('Error: ' + error.message, 'error');
+    } finally {
         btn.disabled = false;
         btn.textContent = originalText;
     }
 }
 
-async function repairService(serviceId) {
+async function repairService(serviceId, btn) {
+    if (btn) btn.disabled = true;
     try {
         const response = await fetch(`/api/services/${serviceId}/repair`, {
             method: 'POST',
@@ -242,20 +265,21 @@ async function repairService(serviceId) {
             }
         });
         
-        const data = await response.json();
+        const data = await parseJsonResponse(response);
         
         if (response.ok) {
             showToast(data.message, 'success');
-            // Close modal and reload after a short delay
             setTimeout(() => {
                 closeDiagnosticsModal();
                 window.location.reload();
             }, 1500);
         } else {
             showToast('Error: ' + (data.error || 'Unknown error occurred'), 'error');
+            if (btn) btn.disabled = false;
         }
     } catch (error) {
         showToast('Error: ' + error.message, 'error');
+        if (btn) btn.disabled = false;
     }
 }
 
@@ -317,22 +341,28 @@ function showDiagnosticsModal(diagnostics) {
     
     html += '</div>';
     
-    // Add repair button if there are any warnings or failures
-    const hasIssues = Object.values(diagnostics.checks).some(c => c.status === 'warning' || c.status === 'fail');
-    if (hasIssues && diagnostics.service.enabled) {
-        html += `<div class="diagnostics-actions">
-            <button class="btn btn-primary" onclick="repairService(${diagnostics.service.id})">
-                🔧 Repair Configuration
-            </button>
-        </div>`;
-    }
-    
     content.textContent = '';
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
     while (doc.body.firstChild) {
         content.appendChild(doc.body.firstChild);
     }
+
+    // Attach repair button via DOM API (no inline onclick interpolation)
+    const hasIssues = Object.values(diagnostics.checks).some(c => c.status === 'warning' || c.status === 'fail');
+    const svcId = Number(diagnostics.service.id);
+    if (hasIssues && diagnostics.service.enabled && Number.isInteger(svcId)) {
+        const actionsDiv = document.createElement('div');
+        actionsDiv.className = 'diagnostics-actions';
+        const repairBtn = document.createElement('button');
+        repairBtn.type = 'button';
+        repairBtn.className = 'btn btn-primary';
+        repairBtn.textContent = '🔧 Repair Configuration';
+        repairBtn.addEventListener('click', () => repairService(svcId, repairBtn));
+        actionsDiv.appendChild(repairBtn);
+        content.appendChild(actionsDiv);
+    }
+
     modal.style.display = 'block';
 }
 
@@ -340,9 +370,9 @@ function closeDiagnosticsModal() {
     document.getElementById('diagnosticsModal').style.display = 'none';
 }
 
-// Auto-hide alerts after 5 seconds
+// Auto-hide transient alerts after 5 seconds (preserve .alert-persistent banners such as one-time API keys)
 document.addEventListener('DOMContentLoaded', function() {
-    const alerts = document.querySelectorAll('.alert');
+    const alerts = document.querySelectorAll('.alert:not(.alert-persistent)');
     alerts.forEach(alert => {
         setTimeout(() => {
             alert.style.opacity = '0';

@@ -1,48 +1,11 @@
 """Integration tests for service CRUD, enable/disable, and API endpoints."""
 import hashlib
-import os
-import sys
-import tempfile
-import shutil
 from unittest.mock import patch, MagicMock
 
 import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 TEST_API_KEY = "test-bypass-key"
 TEST_API_KEY_HASH = hashlib.sha256(TEST_API_KEY.encode()).hexdigest()
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _setup_test_env():
-    os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
-    os.environ.setdefault("CF_API_TOKEN", "test-token")
-    os.environ.setdefault("CF_ZONE_ID", "test-zone")
-    os.environ.setdefault("DOMAIN_ROOT", "test.example.com")
-    os.environ.setdefault("REDIS_HOST", "localhost")
-    os.environ.setdefault("REDIS_PORT", "6379")
-    yield
-    data_dir = os.environ.get("DATA_DIR")
-    if data_dir and os.path.isdir(data_dir):
-        shutil.rmtree(data_dir, ignore_errors=True)
-
-
-@pytest.fixture(scope="session")
-def app():
-    from main import app as flask_app
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-    flask_app.config["SESSION_COOKIE_SECURE"] = False
-    yield flask_app
-
-
-@pytest.fixture(autouse=True)
-def _clear_rate_limits():
-    from main import LOGIN_ATTEMPTS
-    LOGIN_ATTEMPTS.clear()
-    yield
-    LOGIN_ATTEMPTS.clear()
 
 
 class CSRFBypassClient:
@@ -407,6 +370,7 @@ class TestNewServiceForm:
         assert len(svcs) == 1
 
     def test_create_service_validation_error(self, client, db):
+        before_count = len(db.get_all_services())
         resp = client.post("/services/new", data={
             "name": "",
             "router_name": "x",
@@ -415,7 +379,8 @@ class TestNewServiceForm:
             "subdomain_prefix": "x",
             "routing_mode": "unifi",
         }, follow_redirects=False)
-        assert resp.status_code in (302, 200)
+        assert resp.status_code == 200
+        assert len(db.get_all_services()) == before_count
 
 
 # ---------------------------------------------------------------------------

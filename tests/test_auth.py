@@ -1,46 +1,5 @@
 """Unit tests for authentication flows in RouteGhost."""
-import os
-import sys
-import tempfile
-import shutil
-
 import pytest
-
-# Ensure the app directory is on the path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _setup_test_env():
-    """Set up test environment variables before any app imports."""
-    os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
-    os.environ.setdefault("CF_API_TOKEN", "test")
-    os.environ.setdefault("CF_ZONE_ID", "test")
-    os.environ.setdefault("DOMAIN_ROOT", "test.example.com")
-    yield
-    # Cleanup
-    data_dir = os.environ.get("DATA_DIR")
-    if data_dir and os.path.isdir(data_dir):
-        shutil.rmtree(data_dir, ignore_errors=True)
-
-
-@pytest.fixture(scope="session")
-def app():
-    """Create the Flask app for testing."""
-    from main import app as flask_app
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-    flask_app.config["SESSION_COOKIE_SECURE"] = False
-    yield flask_app
-
-
-@pytest.fixture(autouse=True)
-def _clear_rate_limits():
-    """Clear rate limit state between tests."""
-    from main import LOGIN_ATTEMPTS
-    LOGIN_ATTEMPTS.clear()
-    yield
-    LOGIN_ATTEMPTS.clear()
 
 
 class CSRFBypassClient:
@@ -327,29 +286,28 @@ class TestTwoFactorAuth:
 # Recovery Code Tests
 # ============================================================
 class TestRecoveryCodes:
-    def test_recovery_code_entropy(self, client, db):
-        """Recovery codes should be 16 hex chars (64-bit entropy)."""
-        import pyotp
-        secret = pyotp.random_base32()
-        user_id = _create_test_user(db, "recovery_user", "StrongPass1!", totp_secret=secret)
-        # Login to get a session
-        with client.session_transaction() as sess:
-            sess["user_id"] = user_id
-            sess["_fresh"] = True
-            sess["_id"] = "test-session-id"
+    def test_recovery_code_entropy(self, app, db):
+        """Generated recovery codes from the real endpoint must be 16 hex chars (64-bit entropy) and stored hashed."""
+        user_id = _create_test_user(db, "recovery_user", "StrongPass1!")
+        try:
+            c = app.test_client()
+            login_resp = c.post(
+                "/auth/login/password",
+                json={"username": "recovery_user", "password": "StrongPass1!"},
+            )
+            assert login_resp.status_code == 200
 
-        with client.session_transaction() as sess:
-            sess["user_id"] = user_id
-        # Generate recovery codes
-        with client.session_transaction() as sess:
-            sess["_user_id"] = str(user_id)
-
-        # Use the app's generate endpoint
-        client.post("/auth/2fa/recovery-codes/generate")
-        # This may require login, test the codes directly
-        from main import secrets as _secrets
-        code = _secrets.token_hex(8)
-        assert len(code) == 16, "Recovery code should be 16 hex characters"
+            resp = c.post("/auth/2fa/recovery-codes/generate")
+            assert resp.status_code == 200
+            codes = resp.get_json()["codes"]
+            assert len(codes) >= 8
+            for code in codes:
+                assert len(code) == 16
+                int(code, 16)  # Must be valid hex
+            stored = db.get_unused_recovery_codes(user_id)
+            assert len(stored) == len(codes)
+        finally:
+            db.delete_user(user_id)
 
 
 # ============================================================
@@ -357,29 +315,37 @@ class TestRecoveryCodes:
 # ============================================================
 class TestUsernameEnumeration:
     def test_login_begin_nonexistent_user(self, client):
-        """Login begin for nonexistent user returns generic error."""
+        """Login begin for nonexistent user returns generic 400 error."""
         resp = client.post(
             "/auth/login/begin",
             json={"username": "definitely_not_real"},
         )
-        # Should NOT say "User not found" - should be generic
-        assert resp.status_code in (400, 429)
+        assert resp.status_code == 400
         data = resp.get_json()
-        if resp.status_code == 400:
-            assert "user not found" not in data.get("error", "").lower()
-            assert "no credentials" not in data.get("error", "").lower()
-            assert "authentication failed" in data.get("error", "").lower()
+        assert "user not found" not in data.get("error", "").lower()
+        assert "no credentials" not in data.get("error", "").lower()
+        assert "authentication failed" in data.get("error", "").lower()
 
 
 # ============================================================
 # Logout Tests
 # ============================================================
 class TestLogout:
-    def test_logout_redirects(self, client):
-        """Logout redirects to login page."""
-        resp = client.get("/logout", follow_redirects=False)
-        # May redirect (302) or show login
-        assert resp.status_code in (302, 303, 200)
+    def test_logout_rejects_get_and_clears_session_on_post(self, app, db):
+        """GET /logout is rejected (405) to prevent logout CSRF; POST /logout clears session and redirects."""
+        uid = _create_test_user(db, "logout_user", "StrongPass1!")
+        try:
+            c = app.test_client()
+            c.post("/auth/login/password", json={"username": "logout_user", "password": "StrongPass1!"})
+            assert c.get("/logout").status_code == 405
+
+            resp = c.post("/logout", follow_redirects=False)
+            assert resp.status_code in (302, 303)
+            # Subsequent protected request must require login again
+            check = c.get("/settings", follow_redirects=False)
+            assert check.status_code == 302
+        finally:
+            db.delete_user(uid)
 
 
 # ============================================================
@@ -387,11 +353,11 @@ class TestLogout:
 # ============================================================
 class TestSecurityHeaders:
     def test_security_headers_present(self, client):
-        """All security headers are present on responses."""
+        """All modern security headers are present on responses (without deprecated X-XSS-Protection)."""
         resp = client.get("/")
         assert resp.headers.get("X-Content-Type-Options") == "nosniff"
         assert resp.headers.get("X-Frame-Options") == "DENY"
-        assert resp.headers.get("X-XSS-Protection") == "1; mode=block"
+        assert "X-XSS-Protection" not in resp.headers
         assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
         assert "camera=()" in resp.headers.get("Permissions-Policy", "")
         assert "frame-ancestors" in resp.headers.get("Content-Security-Policy", "")

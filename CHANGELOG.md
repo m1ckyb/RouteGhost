@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2027.1.0] - 2027-01-03
+
+### Added
+- Dedicated `gunicorn.conf.py` with a `worker_exit` hook to cleanly stop background threads and MQTT without clobbering Gunicorn's OS signal handlers.
+- Unit test suites for `routing.py` (`tests/test_routing.py`) and `mqtt_handler.py` (`tests/test_mqtt.py`), plus regression tests for all security, concurrency, and routing isolation fixes.
+- Automated `pytest` and `pip-audit` jobs in `.github/workflows/ci.yml`, plus CI-gated multi-arch (`amd64`/`arm64`) builds with SBOM and provenance in `.github/workflows/docker-image.yml`.
+- Support for optional `MQTT_TLS` (auto-enabled on port `8883`) and configurable `SESSION_COOKIE_SECURE` environment variable.
+- Password confirmation modal for disabling 2FA in Settings.
+
+### Changed
+- Switched project versioning and Docker image release tagging from Semantic Versioning (SemVer) to Calendar Versioning (CalVer `YYYY.M.MICRO`, e.g., `2027.1.0`).
+- Hardened Docker container and `entrypoint.sh`: moved `entrypoint.sh` to `/usr/local/bin/entrypoint.sh` owned by `root:root`, kept `/app` application files read-only for `appuser`, restricted `chown` strictly to `/app/data`, added `set -eu`, `umask 077`, `PUID`/`PGID >= 1` validation, and dropped unnecessary capabilities (`cap_drop: [ALL]`, `no-new-privileges:true`) in Compose files.
+- Upgraded `TOFUHostKeyPolicy` SSH host key pinning from global MD5 to per-host (`host:port`) SHA-256 fingerprints and switched SSH private key loading to in-memory `io.StringIO` (no temp files on disk).
+- Derived a domain-separated Flask session signing key via HMAC-SHA256 (`get_session_secret_key`) separate from the SQLite Fernet encryption key, with atomic `0600` `.secret_key` creation.
+- Changed `/logout` to `POST`-only with CSRF protection and full `session.clear()`.
+- Consolidated UniFi session management into `unifi_session_context()`, bounded `unifi_request` retries, parallelized `perform_health_check()` with `ThreadPoolExecutor`, and centralized isolated test fixtures in `tests/conftest.py`.
+- Added explicit `cryptography==49.0.0` dependency to `requirements.txt` and scoped Dependabot grouping to `minor`/`patch` updates.
+
+### Fixed
+- **Security**: Blocked credential exfiltration and SSRF across all `/api/test/*` endpoints by refusing to reuse stored secrets for custom hosts/zones and validating hosts, ports, and 32-char hex Cloudflare Zone IDs.
+- **Security**: Fixed fail-open 2FA bypass when `pyotp` is unavailable or `totp_secret` fails decryption, required `current_password` in `/api/users/<username>/reset-password`, prevented non-compliant users from disabling `ENFORCE_2FA`, added TOTP replay/TTL checks, and restricted CSRF exemptions to verified `X-API-Key` headers only.
+- **Security**: Fixed SSRF bypass in `validate_target_url()` for `0.0.0.0`, `::`, and IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`).
+- **Security**: Resolved all 7 open GitHub CodeQL `py/stack-trace-exposure` alerts (`#19–#22`, `#25`, `#36–#37`) by logging WireGuard configuration and `wg-quick` exception details server-side instead of propagating `str(e)` into API JSON responses.
+- **Security**: Stopped echoing plaintext `CF_API_TOKEN`, `REDIS_PASS`, and `UNIFI_PASS` into `/onboarding` HTML DOM and stopped logging WebAuthn credentials in warning logs.
+- **Routing & Concurrency**: Fixed TOCTOU races around `_service_ops_lock` (including locking `rotate_service`, `edit_service`, and `api_delete_service`), isolated mixed `unifi` + `vps` routing modes across firewall toggling, Origin Rules, and port rotation, fixed `VPSManager.cleanup_port_forward()` substring `grep` bug (`80` matching `8080`) and async SSH close, and added proper WireGuard config validation + `0600` atomic file creation.
+- **Reliability**: Fixed `migrate_env_to_db()` never running under Gunicorn, thread-safe `_redis_client` handling, fast `1s` Redis probe in `/healthz` to avoid false-unhealthy Docker restarts, `get_public_ip()` validation, atomic `0600` `backup_database()`, streaming `check_service_health()`, `WHERE slug = ? COLLATE NOCASE` index usage in `database.py`, `expires_at` preservation in `PUT /api/redirects/<id>`, and 4 copy-pasted `"Failed to read log file."` error handlers.
+- **MQTT**: Fixed `MQTT_PORT` empty-string crash, missing Last Will and Testament (`offline`), premature `loop_stop()` before `disconnect()`, lock protection on `self.client`, and missing command topic subscription for newly created services.
+- **Frontend**: Repaired broken API key deletion modal (`#delete-modal`), broken silent Disable 2FA flow, hidden redirect/status badges CSS rule (`.service-header-right .status-badge`), onboarding step validation + `csrf_token` warning, non-HTTPS clipboard copy crashes, static-subdomain regex rendering, `refreshStatus()` polling/visibility guards, and safe DOM creation in diagnostics modal.
+
 ## [0.4.2] - 2026-12-31
 
 ### Changed

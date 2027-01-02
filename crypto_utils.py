@@ -3,12 +3,16 @@
 Uses Fernet (AES-128-CBC + HMAC-SHA256) with a key derived from
 ROUTEGHOST_ENCRYPTION_KEY or DATA_DIR/.secret_key. Values are prefixed with
 'enc:v1:' so existing plaintext values remain transparently readable until
-migrated.
+migrated. Flask session signing keys are domain-separated via HMAC-SHA256.
 """
 import base64
 import hashlib
+import hmac
 import os
 from cryptography.fernet import Fernet, InvalidToken
+from logging_config import get_logger
+
+logger = get_logger("routeghost.crypto")
 
 ENCRYPTED_PREFIX = "enc:v1:"
 
@@ -26,7 +30,7 @@ _fernet_cache = {}
 
 
 def _get_secret_material(data_dir):
-    """Load or create raw key material for deriving the Fernet key."""
+    """Load or atomically create raw key material with 0600 permissions."""
     env_key = os.environ.get("ROUTEGHOST_ENCRYPTION_KEY")
     if env_key:
         return env_key.encode("utf-8")
@@ -40,13 +44,31 @@ def _get_secret_material(data_dir):
             return raw
 
     raw = os.urandom(32)
-    with open(secret_key_file, "wb") as f:
-        f.write(raw)
     try:
-        os.chmod(secret_key_file, 0o600)
-    except OSError:
-        pass
-    return raw
+        fd = os.open(secret_key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        return raw
+    except FileExistsError:
+        with open(secret_key_file, "rb") as f:
+            existing = f.read()
+        if existing:
+            return existing
+        # Existing 0-byte file: overwrite securely
+        fd = os.open(secret_key_file, os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        return raw
+
+
+def get_session_secret_key(data_dir):
+    """Derive a domain-separated Flask session signing key from key material."""
+    material = _get_secret_material(data_dir)
+    return hmac.new(material, b"routeghost:flask-session:v1", hashlib.sha256).digest()
 
 
 def get_fernet(data_dir):
@@ -76,7 +98,7 @@ def encrypt_value(value, data_dir):
     return f"{ENCRYPTED_PREFIX}{token}"
 
 
-def decrypt_value(value, data_dir):
+def decrypt_value(value, data_dir, raise_on_error=False):
     """Decrypt an 'enc:v1:' string; passes plaintext values through unchanged."""
     if not value or not is_encrypted(value):
         return value
@@ -84,5 +106,10 @@ def decrypt_value(value, data_dir):
     try:
         return get_fernet(data_dir).decrypt(token).decode("utf-8")
     except InvalidToken:
-        # Return empty string rather than crashing if key rotated unexpectedly
+        logger.error(
+            "Failed to decrypt sensitive value: invalid encryption key or corrupted ciphertext. "
+            "Verify ROUTEGHOST_ENCRYPTION_KEY or DATA_DIR/.secret_key."
+        )
+        if raise_on_error:
+            raise
         return ""

@@ -1,49 +1,8 @@
 """Regression tests for security, reliability, and concurrency audit fixes."""
 import hashlib
-import os
-import sys
-import tempfile
-import shutil
 from unittest.mock import patch, MagicMock
 
 import pytest
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _setup_test_env():
-    os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
-    os.environ.setdefault("CF_API_TOKEN", "test")
-    os.environ.setdefault("CF_ZONE_ID", "test")
-    os.environ.setdefault("DOMAIN_ROOT", "test.example.com")
-    yield
-    data_dir = os.environ.get("DATA_DIR")
-    if data_dir and os.path.isdir(data_dir):
-        shutil.rmtree(data_dir, ignore_errors=True)
-
-
-@pytest.fixture(scope="session")
-def app():
-    from main import app as flask_app
-    flask_app.config["TESTING"] = True
-    flask_app.config["WTF_CSRF_ENABLED"] = False
-    flask_app.config["SESSION_COOKIE_SECURE"] = False
-    yield flask_app
-
-
-@pytest.fixture(autouse=True)
-def _clear_rate_limits():
-    from main import LOGIN_ATTEMPTS
-    LOGIN_ATTEMPTS.clear()
-    yield
-    LOGIN_ATTEMPTS.clear()
-
-
-@pytest.fixture
-def db(app):
-    import database as _db
-    return _db
 
 
 def _create_user(db_mod, username, password="StrongPass1!"):
@@ -249,3 +208,178 @@ class TestReliabilityFixes:
         finally:
             db.set_setting("ENFORCE_2FA", old_enforce or "0")
             db.delete_user(uid)
+
+
+class TestPrincipalAuditRegressions:
+    def test_validate_target_url_blocks_ipv4_mapped_ipv6_and_unspecified(self):
+        from main import validate_target_url
+
+        for blocked_ip in ("0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:169.254.169.254"):
+            fake_addrinfo = [(10, 1, 6, "", (blocked_ip, 0, 0, 0))]
+            with patch("socket.getaddrinfo", return_value=fake_addrinfo):
+                with pytest.raises(ValueError):
+                    validate_target_url("http://trick.internal:5001")
+
+    def test_api_test_endpoints_do_not_leak_stored_secrets_to_new_hosts(self, app, db):
+        uid = _create_user(db, "audit_exfil_user")
+        db.set_setting("UNIFI_HOST", "192.168.1.1")
+        db.set_setting("UNIFI_USER", "admin")
+        db.set_setting("UNIFI_PASS", "super-secret-unifi-pass")
+        db.set_setting("CF_ZONE_ID", "0123456789abcdef0123456789abcdef")
+        db.set_setting("CF_API_TOKEN", "super-secret-cf-token")
+        try:
+            client = app.test_client()
+            client.post("/auth/login/password", json={"username": "audit_exfil_user", "password": "StrongPass1!"})
+
+            # Attacker host without password MUST be rejected (400) before any outbound request
+            with patch("main.login_unifi_with_retry") as mock_login:
+                resp = client.post("/api/test/unifi", json={"host": "attacker.example"})
+                assert resp.status_code == 400
+                mock_login.assert_not_called()
+
+            # Path-traversal zone_id MUST be rejected
+            with patch("requests.get") as mock_get:
+                resp_cf = client.post("/api/test/cloudflare", json={"zone_id": "../../user/tokens"})
+                assert resp_cf.status_code == 400
+                mock_get.assert_not_called()
+        finally:
+            db.delete_user(uid)
+
+    def test_2fa_fails_closed_when_pyotp_unavailable_or_decrypt_fails(self, app, db):
+        import pyotp
+        uid = _create_user(db, "audit_failclosed_2fa")
+        db.update_user_totp(uid, pyotp.random_base32())
+        try:
+            client = app.test_client()
+            with patch("main.pyotp", None):
+                resp = client.post("/auth/login/password", json={"username": "audit_failclosed_2fa", "password": "StrongPass1!"})
+                assert resp.status_code == 503
+
+            # Corrupt ciphertext simulates key mismatch -> must fail closed (503), not bypass 2FA
+            with db.get_db() as conn:
+                conn.execute("UPDATE users SET totp_secret = ? WHERE id = ?", ("enc:v1:corrupted-token", uid))
+                conn.commit()
+            resp2 = client.post("/auth/login/password", json={"username": "audit_failclosed_2fa", "password": "StrongPass1!"})
+            assert resp2.status_code == 503
+        finally:
+            db.delete_user(uid)
+
+    def test_reset_password_requires_current_password(self, app, db):
+        uid = _create_user(db, "audit_reset_self", "StrongPass1!")
+        try:
+            client = app.test_client()
+            client.post("/auth/login/password", json={"username": "audit_reset_self", "password": "StrongPass1!"})
+
+            resp_no_pw = client.post("/api/users/audit_reset_self/reset-password", json={})
+            assert resp_no_pw.status_code == 400
+
+            resp_wrong_pw = client.post("/api/users/audit_reset_self/reset-password", json={"current_password": "Wrong1!"})
+            assert resp_wrong_pw.status_code == 403
+
+            resp_ok = client.post("/api/users/audit_reset_self/reset-password", json={"current_password": "StrongPass1!"})
+            assert resp_ok.status_code == 200
+            new_pw = resp_ok.get_json()["password"]
+            assert len(new_pw) >= 12
+        finally:
+            db.delete_user(uid)
+
+    def test_non_compliant_user_cannot_disable_enforce_2fa(self, app, db):
+        uid = _create_user(db, "audit_2fa_selfdisable")
+        db.set_setting("ENFORCE_2FA", "1")
+        try:
+            client = app.test_client()
+            client.post("/auth/login/password", json={"username": "audit_2fa_selfdisable", "password": "StrongPass1!"})
+            client.post("/settings", data={"ENFORCE_2FA": "0"})
+            assert db.get_setting("ENFORCE_2FA") == "1"
+        finally:
+            db.set_setting("ENFORCE_2FA", "0")
+            db.delete_user(uid)
+
+    def test_dummy_api_key_cannot_bypass_csrf(self, app, db):
+        uid = _create_user(db, "audit_csrf_dummy")
+        prev_csrf = app.config.get("WTF_CSRF_ENABLED", False)
+        app.config["WTF_CSRF_ENABLED"] = True
+        try:
+            client = app.test_client()
+            resp = client.post(
+                "/api/settings",
+                json={"key": "DOMAIN_ROOT", "value": "evil.example.com"},
+                headers={"X-API-Key": "definitely-not-a-valid-key"},
+            )
+            assert resp.status_code == 400
+        finally:
+            app.config["WTF_CSRF_ENABLED"] = prev_csrf
+            db.delete_user(uid)
+
+    def test_onboarding_masks_secrets_and_skips_csrf_token(self, app, db):
+        uid = _create_user(db, "audit_onboard_user")
+        db.set_setting("CF_API_TOKEN", "onboarding-secret-12345")
+        try:
+            client = app.test_client()
+            client.post("/auth/login/password", json={"username": "audit_onboard_user", "password": "StrongPass1!"})
+            resp = client.get("/onboarding")
+            assert resp.status_code == 200
+            assert "onboarding-secret-12345" not in resp.get_data(as_text=True)
+
+            post_resp = client.post(
+                "/onboarding/complete",
+                data={"csrf_token": "tok", "DOMAIN_ROOT": "onboard.example.com", "CF_API_TOKEN": ""},
+                follow_redirects=False,
+            )
+            assert post_resp.status_code == 302
+            assert db.get_setting("csrf_token") is None
+            assert db.get_setting("CF_API_TOKEN") == "onboarding-secret-12345"
+        finally:
+            db.delete_user(uid)
+
+    def test_redirect_put_preserves_expires_at_when_omitted(self, app, db):
+        uid = _create_user(db, "audit_redir_exp")
+        api_key = "redir-exp-test-key"
+        db.add_api_key(uid, hashlib.sha256(api_key.encode()).hexdigest(), "k")
+        headers = {"X-API-Key": api_key}
+        try:
+            client = app.test_client()
+            create_resp = client.post(
+                "/api/redirects",
+                json={"slug": "exp-keep", "target_type": "url", "target_url": "https://example.com", "expires_at": "2030-01-01T00:00"},
+                headers=headers,
+            )
+            assert create_resp.status_code == 201
+            rid = create_resp.get_json()["redirect"]["id"]
+
+            put_resp = client.put(
+                f"/api/redirects/{rid}",
+                json={"target_type": "url", "target_url": "https://example.org"},
+                headers=headers,
+            )
+            assert put_resp.status_code == 200
+            assert put_resp.get_json()["redirect"]["expires_at"] == "2030-01-01T00:00"
+            db.delete_redirect(rid)
+        finally:
+            db.delete_user(uid)
+
+    def test_mixed_routing_modes_isolate_unifi_close_from_vps(self, db):
+        import main
+        s_unifi = db.add_service("UniFi Svc", "u-router", "u-svc", "http://192.168.1.10:8080", "u", routing_mode="unifi")
+        s_vps = db.add_service("VPS Svc", "v-router", "v-svc", "http://192.168.1.11:8081", "v", routing_mode="vps")
+        db.update_service_status(s_unifi, True, "u-12345678.example.com", 23456)
+        db.update_service_status(s_vps, True, "v-12345678.example.com", 34567)
+        try:
+            mock_r = MagicMock()
+            def _fake_cf(method, endpoint, *args, **kwargs):
+                if "rulesets" in endpoint:
+                    return {"result": {"id": "rs1", "rules": []}}
+                return {"result": []}
+            with patch("main.get_redis", return_value=mock_r), \
+                 patch("main.toggle_unifi", return_value=True) as mock_toggle, \
+                 patch("main.cf_request", side_effect=_fake_cf), \
+                 patch("main.sync_unifi_groups"), \
+                 patch("main.mqtt_manager.publish_state"):
+                res = main.turn_off_service(s_unifi)
+                assert "disabled" in res["message"]
+                # Even though the VPS service is still active, UniFi MUST be closed!
+                mock_toggle.assert_called_once()
+                assert mock_toggle.call_args[0][0] is False
+        finally:
+            db.delete_service(s_unifi)
+            db.delete_service(s_vps)

@@ -115,7 +115,7 @@
 
                 <div class="form-group">
                     <label for="redir_slug">Slug (leave blank for random ID)</label>
-                    <input type="text" id="redir_slug" placeholder="e.g. FuelApp or leave empty for random" pattern="[a-zA-Z0-9_-]*">
+                    <input type="text" id="redir_slug" placeholder="e.g. FuelApp or leave empty for random" pattern="[a-zA-Z0-9_-]*" maxlength="64">
                     <small style="color: var(--text-dim);">URL will be <code>{{ base_url }}/redir/&lt;slug&gt;</code></small>
                 </div>
 
@@ -170,8 +170,10 @@
 <script>
 function toggleTargetFields() {
     const type = document.getElementById('redir_target_type').value;
-    document.getElementById('target_url_group').style.display = type === 'url' ? 'block' : 'none';
-    document.getElementById('service_select_group').style.display = type === 'service' ? 'block' : 'none';
+    const isUrl = type === 'url';
+    document.getElementById('target_url_group').style.display = isUrl ? 'block' : 'none';
+    document.getElementById('service_select_group').style.display = isUrl ? 'none' : 'block';
+    document.getElementById('redir_target_url').disabled = !isUrl;
 }
 
 function openCreateModal() {
@@ -204,7 +206,7 @@ function openEditModal(btn) {
         : 'Leave blank for open link';
     document.getElementById('clear_passcode_wrap').style.display = hasPass ? 'block' : 'none';
     document.getElementById('redir_clear_passcode').checked = false;
-    document.getElementById('redir_expires_at').value = btn.dataset.expires ? btn.dataset.expires.slice(0, 16) : '';
+    document.getElementById('redir_expires_at').value = btn.dataset.expires ? btn.dataset.expires.slice(0, 16).replace(' ', 'T') : '';
     toggleTargetFields();
     document.getElementById('redirectModal').style.display = 'block';
 }
@@ -215,6 +217,8 @@ function closeRedirectModal() {
 
 async function saveRedirect(event) {
     event.preventDefault();
+    const saveBtn = document.getElementById('saveRedirectBtn');
+    if (saveBtn) saveBtn.disabled = true;
     const id = document.getElementById('redir_id').value;
     const payload = {
         slug: document.getElementById('redir_slug').value.trim(),
@@ -238,7 +242,7 @@ async function saveRedirect(event) {
             },
             body: JSON.stringify(payload)
         });
-        const data = await resp.json();
+        const data = await parseJsonResponse(resp);
         if (resp.ok) {
             showToast(data.message || 'Redirect saved!', 'success');
             closeRedirectModal();
@@ -248,6 +252,8 @@ async function saveRedirect(event) {
         }
     } catch (e) {
         showToast('Error: ' + e.message, 'error');
+    } finally {
+        if (saveBtn) saveBtn.disabled = false;
     }
 }
 

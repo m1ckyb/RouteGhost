@@ -30,6 +30,7 @@
     - `settings.html`: Configuration page (tabbed).
     - `login.html`: Authentication page.
 - `requirements.txt`: Python dependencies.
+- `VERSION.txt`: Current application version using Calendar Versioning (`YYYY.M.MICRO`, e.g., `2027.1.0`).
 
 ## Development Guidelines
 
@@ -145,15 +146,14 @@ When requested to "Make a dev release":
 
 1.  **Push to Dev**: Push the current code to the `dev` branch.
 
-When requested to "Make a release", where `<type>` is Patch, Minor, or Major, the following steps must be performed on the **`dev` branch** based on Semantic Versioning:
+When requested to "Make a release", the following steps must be performed on the **`dev` branch**:
 
-1.  **Determine New Version**: Read the current version from `VERSION.txt` (e.g., X.Y.Z).
-    - For a Patch release, the new version will be X.Y.(Z+1).
-    - For a Minor release, the new version will be X.(Y+1).0.
-    - For a Major release, the new version will be (X+1).0.0.
+1.  **Determine New Version**: This project uses [Calendar Versioning (CalVer)](https://calver.org/) in `YYYY.M.MICRO` format (non-zero-padded month, e.g., `2027.1.0`). Read the current version from `VERSION.txt` and check the current year (`YYYY`) and month (`M`, without leading zero):
+    - If `VERSION.txt` already starts with the current `YYYY.M.` (e.g., `2027.1.0`), increment `MICRO` by 1 (e.g., `2027.1.1`).
+    - Otherwise (new month, new year, or migrating from a previous scheme), set the new version to `YYYY.M.0` (e.g., `2027.1.0`).
 
 2.  **Update `CHANGELOG.md`**:
-    - Create a new version heading with the new version number and current date (e.g., `## [1.0.0] - YYYY-MM-DD`).
+    - Create a new version heading with the new version number and current date (e.g., `## [2027.1.0] - 2027-01-03`).
     - Move **only** the content from `unreleased.md` that hasn't been released yet into this new section.
     - **CRITICAL**: Ensure you do not duplicate entries already present in older versions of `CHANGELOG.md`.
     - Do not add an `[Unreleased]` section back to the top of `CHANGELOG.md`.
@@ -170,5 +170,5 @@ When requested to "Make a release", where `<type>` is Patch, Minor, or Major, th
 
 8.  **Merge to Main**: Checkout `main`, merge `dev`, and push to `origin main`.
 
-9.  **GitHub Release**: Use the `gh` CLI to create a release/pre-release on GitHub, using the notes extracted from the changelog.
-    - Command: `gh release create vX.Y.Z --title "vX.Y.Z - Description" --notes "content from changelog" --prerelease`
+9.  **GitHub Release**: Use the `gh` CLI to create a release on GitHub, using the notes extracted from the changelog.
+    - Command: `gh release create vYYYY.M.MICRO --title "vYYYY.M.MICRO - Description" --notes "content from changelog"`
